@@ -1,0 +1,66 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "osv-py"
+version = "0.1.0"
+description = "Pure-Python lockfile parser and OSV vulnerability client with differential parity against osv-scanner"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+authors = [{ name = "Adam Jackson" }]
+keywords = ["osv", "security", "vulnerability", "sca", "lockfile", "sbom", "cvss"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Topic :: Security",
+  "Typing :: Typed",
+]
+dependencies = []
+
+[dependency-groups]
+dev = [
+  "mypy>=1.11",
+  "pytest>=8.3",
+  "ruff>=0.6",
+]
+
+[project.urls]
+Repository = "https://github.com/adam-jackson-cf/osv-py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/osv_py"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+markers = [
+  "live_oracle: opt-in live api.osv.dev differential parity against real osv-scanner",
+  "oracle: differential parity tests requiring local osv-scanner binary",
+]
+addopts = "-m 'not live_oracle'"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["osv_py", "tests"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+packages = ["osv_py"]
+mypy_path = "src"

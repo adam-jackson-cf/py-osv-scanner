@@ -1,0 +1,232 @@
+"""High-level vulnerability scanning entrypoints for lockfiles and directories."""
+
+from __future__ import annotations
+
+import os
+import warnings
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+from osv_py.client import OfflineOsvStore, OsvClient, VulnerabilitySource
+from osv_py.grouping import build_advisory_groups
+from osv_py.models import ExtractedPackage, PackageResult, ScanResult, SourceResult
+from osv_py.parsers import (
+    GO_MANIFEST_NAME,
+    extract_packages,
+    is_supported_lockfile,
+    parse_lockfile_spec,
+)
+
+DEFAULT_EXCLUDED_DIRS = frozenset(
+    {
+        ".git",
+        ".hg",
+        ".svn",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "node_modules",
+        "vendor",
+        "target",
+        "dist",
+        "build",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+    }
+)
+
+
+class OfflineScanError(RuntimeError):
+    """Raised when offline=True is requested without an offline_db_path or custom client."""
+
+
+def _resolve_source(
+    *,
+    client: VulnerabilitySource | None,
+    offline: bool,
+    offline_db_path: str | Path | None,
+    api_base_url: str | None,
+    timeout_seconds: float,
+    cache_dir: Path | None,
+) -> VulnerabilitySource:
+    if client is not None:
+        return client
+    if offline_db_path is not None:
+        return OfflineOsvStore(offline_db_path)
+    if offline:
+        raise OfflineScanError(
+            "Offline scanning requested without 'offline_db_path' or a custom client."
+        )
+    return OsvClient(
+        api_base_url=api_base_url,
+        timeout_seconds=timeout_seconds,
+        cache_dir=cache_dir,
+    )
+
+
+def _format_source_path(path: Path, base_dir: Path | None) -> str:
+    if base_dir is None:
+        return str(path)
+    try:
+        return path.resolve().relative_to(base_dir.resolve()).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def scan_lockfiles(
+    lockfiles: Sequence[str | Path] = (),
+    *,
+    source_roots: Sequence[str | Path] = (),
+    base_dir: str | Path | None = None,
+    client: VulnerabilitySource | None = None,
+    offline: bool = False,
+    offline_db_path: str | Path | None = None,
+    api_base_url: str | None = None,
+    timeout_seconds: float = 30.0,
+    cache_dir: Path | None = None,
+) -> ScanResult:
+    """Scan explicit lockfiles and/or Go source roots and return a structured ScanResult."""
+    root = Path(base_dir).resolve() if base_dir is not None else None
+    all_specs: list[tuple[str | None, Path]] = []
+
+    for item in lockfiles:
+        fmt, raw_path = parse_lockfile_spec(str(item))
+        resolved = Path(raw_path)
+        if not resolved.is_absolute() and root is not None:
+            resolved = (root / resolved).resolve()
+        all_specs.append((fmt, resolved))
+
+    for src_root in source_roots:
+        resolved_dir = Path(src_root)
+        if not resolved_dir.is_absolute() and root is not None:
+            resolved_dir = (root / resolved_dir).resolve()
+        go_mod = resolved_dir / GO_MANIFEST_NAME
+        if go_mod.is_file():
+            all_specs.append((None, go_mod))
+
+    extracted_by_source: list[tuple[str, list[ExtractedPackage]]] = []
+    all_packages: list[ExtractedPackage] = []
+    collected_warnings: list[str] = []
+
+    for fmt, file_path in all_specs:
+        display_path = _format_source_path(file_path, root)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            pkgs = extract_packages(
+                file_path,
+                parser_format=fmt,
+                source_path=display_path,
+            )
+        for item_warn in caught:
+            collected_warnings.append(str(item_warn.message))
+        extracted_by_source.append((display_path, pkgs))
+        all_packages.extend(pkgs)
+
+    if not all_packages:
+        return ScanResult(results=(), warnings=tuple(collected_warnings))
+
+    vuln_source = _resolve_source(
+        client=client,
+        offline=offline,
+        offline_db_path=offline_db_path,
+        api_base_url=api_base_url,
+        timeout_seconds=timeout_seconds,
+        cache_dir=cache_dir,
+    )
+    vulns_by_pkg = vuln_source.query_packages(all_packages)
+
+    source_results: list[SourceResult] = []
+    for display_path, pkgs in extracted_by_source:
+        pkg_results: list[PackageResult] = []
+        for pkg in pkgs:
+            vulns = tuple(vulns_by_pkg.get(pkg.identity, ()))
+            groups = (
+                build_advisory_groups(vulns, pkg.name, pkg.ecosystem) if vulns else ()
+            )
+            pkg_results.append(
+                PackageResult(
+                    package=pkg,
+                    vulnerabilities=vulns,
+                    groups=groups,
+                )
+            )
+        source_results.append(
+            SourceResult(
+                source_path=display_path,
+                source_type="lockfile",
+                packages=tuple(pkg_results),
+            )
+        )
+
+    return ScanResult(
+        results=tuple(source_results),
+        warnings=tuple(collected_warnings),
+    )
+
+
+def discover_lockfiles(
+    directory: str | Path,
+    *,
+    excluded_dirs: frozenset[str] = DEFAULT_EXCLUDED_DIRS,
+    exclude_predicate: Callable[[Path], bool] | None = None,
+) -> list[Path]:
+    """Discover supported lockfiles and go.mod manifests under ``directory``."""
+    root = Path(directory).resolve()
+    if root.is_file():
+        return [root] if is_supported_lockfile(root) else []
+
+    discovered: list[Path] = []
+    for current_str, dirnames, filenames in os.walk(root, topdown=True):
+        current = Path(current_str)
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in excluded_dirs
+            and (exclude_predicate is None or not exclude_predicate(current / d))
+        )
+        file_set = set(filenames)
+        for fname in sorted(filenames):
+            candidate = current / fname
+            if not is_supported_lockfile(candidate):
+                continue
+            if exclude_predicate is not None and exclude_predicate(candidate):
+                continue
+            # Prefer go.mod over go.sum when both exist in the same directory
+            if fname == "go.sum" and GO_MANIFEST_NAME in file_set:
+                continue
+            discovered.append(candidate)
+    return discovered
+
+
+def scan_directory(
+    directory: str | Path,
+    *,
+    excluded_dirs: frozenset[str] = DEFAULT_EXCLUDED_DIRS,
+    exclude_predicate: Callable[[Path], bool] | None = None,
+    client: VulnerabilitySource | None = None,
+    offline: bool = False,
+    offline_db_path: str | Path | None = None,
+    api_base_url: str | None = None,
+    timeout_seconds: float = 30.0,
+    cache_dir: Path | None = None,
+) -> ScanResult:
+    """Discover lockfiles under ``directory`` and scan them for vulnerabilities."""
+    root = Path(directory).resolve()
+    lockfiles = discover_lockfiles(
+        root,
+        excluded_dirs=excluded_dirs,
+        exclude_predicate=exclude_predicate,
+    )
+    if not lockfiles:
+        return ScanResult()
+    return scan_lockfiles(
+        lockfiles,
+        base_dir=root if root.is_dir() else root.parent,
+        client=client,
+        offline=offline,
+        offline_db_path=offline_db_path,
+        api_base_url=api_base_url,
+        timeout_seconds=timeout_seconds,
+        cache_dir=cache_dir,
+    )
