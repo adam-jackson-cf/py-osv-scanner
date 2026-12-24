@@ -51,7 +51,7 @@ Releases use GitHub Actions **Trusted Publishing (OIDC)** defined in `.github/wo
 
 - `ruff check src tests` and `mypy --strict src/py_osv_scanner` report zero errors (`checks/run.sh`, `.github/workflows/ci.yml`).
 - `uv run twine check --strict dist/*` prints `PASSED` for both `.whl` and `.tar.gz` (`checks/run.sh`).
-- GitHub Actions CI passes across `ubuntu-latest`, `macos-latest`, and `windows-latest` on Python `3.12`, `3.13`, and `3.14` (`.github/workflows/ci.yml`).
+- GitHub Actions CI passes across `ubuntu-latest` (Python `3.12`, `3.13`, `3.14`), `macos-latest` (`3.12`), and `windows-latest` (`3.12`) (`.github/workflows/ci.yml`).
 - On release events, `.github/workflows/release.yml` verifies `github.event.release.tag_name == f"v{py_osv_scanner.__version__}"` before publishing with attestations.
 
 ## Related Docs
