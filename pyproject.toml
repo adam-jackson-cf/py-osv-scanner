@@ -67,6 +67,7 @@ packages = ["src/py_osv_scanner"]
 include = [
   "/src/py_osv_scanner",
   "/tests",
+  "/docs",
   "/README.md",
   "/LICENSE",
   "/THIRD_PARTY_NOTICES.md",
