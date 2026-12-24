@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 
-from osv_py.models import ExtractedPackage
+from py_osv_scanner.models import ExtractedPackage
 
 _MIX_HEX_RE = re.compile(
     r'^\s*"(?P<dep>[^"]+)"\s*:\s*\{:hex,\s*:(?P<pkg>[A-Za-z0-9_]+),\s*"(?P<ver>[^"]+)"'

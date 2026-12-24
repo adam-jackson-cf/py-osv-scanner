@@ -26,7 +26,7 @@ echo "[py-osv-scanner] Running ruff check (tier=${TIER})..."
 uv run ruff check src tests
 
 echo "[py-osv-scanner] Running mypy --strict (tier=${TIER})..."
-uv run mypy --strict src/osv_py
+uv run mypy --strict src/py_osv_scanner
 
 if [[ "${TIER}" == "edit" ]]; then
   echo "[py-osv-scanner] Running unit and parity test suite (tier=edit)..."
@@ -51,7 +51,7 @@ from pathlib import Path
 whl = next(Path("dist").glob("py_osv_scanner-*.whl"))
 with zipfile.ZipFile(whl) as zf:
     names = set(zf.namelist())
-    assert "osv_py/py.typed" in names, "Missing py.typed in wheel"
+    assert "py_osv_scanner/py.typed" in names, "Missing py.typed in wheel"
     assert any(n.endswith("licenses/LICENSE") for n in names), "Missing LICENSE in wheel"
     assert any(n.endswith("licenses/THIRD_PARTY_NOTICES.md") for n in names), "Missing THIRD_PARTY_NOTICES.md in wheel"
     assert not any("HANDOFF.md" in n for n in names), "HANDOFF.md leaked into wheel"
@@ -72,21 +72,20 @@ PY
     uv venv --python 3.12 "${TMP_VENV}"
     uv pip install --python "${TMP_VENV}/bin/python" --no-deps "${DIST_FILE}"
     "${TMP_VENV}/bin/py-osv-scanner" --version
-    "${TMP_VENV}/bin/osv-py" --version
     "${TMP_VENV}/bin/python" -c '
 import tempfile
 from pathlib import Path
-import osv_py
+import py_osv_scanner
 
 with tempfile.TemporaryDirectory() as td:
     p = Path(td) / "requirements.txt"
     p.write_text("requests==2.31.0\n", encoding="utf-8")
-    pkgs = osv_py.extract_packages(p)
+    pkgs = py_osv_scanner.extract_packages(p)
     assert len(pkgs) == 1, pkgs
     assert (pkgs[0].ecosystem, pkgs[0].name, pkgs[0].version) == ("PyPI", "requests", "2.31.0"), pkgs
-    report = osv_py.to_osv_scanner_json(osv_py.ScanResult(results=[]))
+    report = py_osv_scanner.to_osv_scanner_json(py_osv_scanner.ScanResult(results=[]))
     assert report == {"results": []}
-print("Isolated --no-deps smoke test passed:", osv_py.__version__)
+print("Isolated --no-deps smoke test passed:", py_osv_scanner.__version__)
 '
     rm -rf "${TMP_VENV}"
   done

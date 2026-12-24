@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from osv_py.parsers import extract_packages
+from py_osv_scanner.parsers import extract_packages
 from tests.oracle import oracle_extract_tuples
 
 TIER2_CASES: list[tuple[str, dict[str, str]]] = [

@@ -1,4 +1,4 @@
-"""Core data models for osv-py."""
+"""Core data models for py-osv-scanner."""
 
 from __future__ import annotations
 

@@ -14,7 +14,7 @@ import re
 from typing import Any
 from urllib.parse import unquote
 
-from osv_py.models import ExtractedPackage
+from py_osv_scanner.models import ExtractedPackage
 
 _NON_REGISTRY_PREFIXES = (
     "file:",

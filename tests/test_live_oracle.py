@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-import osv_py
+import py_osv_scanner
 from tests.oracle import oracle_scan_live
 
 
@@ -80,13 +80,13 @@ def test_live_api_osv_dev_parity_against_real_osv_scanner(
         encoding="utf-8",
     )
 
-    # Query live api.osv.dev with both real osv-scanner 2.7.0 and osv-py
+    # Query live api.osv.dev with both real osv-scanner 2.7.0 and py-osv-scanner
     oracle_payload = oracle_scan_live(tmp_path, mode="dir")
-    osv_py_result = osv_py.scan_directory(tmp_path)
-    osv_py_payload = osv_py.to_osv_scanner_json(osv_py_result)
+    py_osv_scanner_result = py_osv_scanner.scan_directory(tmp_path)
+    py_osv_scanner_payload = py_osv_scanner.to_osv_scanner_json(py_osv_scanner_result)
 
     expected = _group_fingerprints(oracle_payload)
-    actual = _group_fingerprints(osv_py_payload)
+    actual = _group_fingerprints(py_osv_scanner_payload)
 
     assert expected, "Expected known historical vulnerabilities from live api.osv.dev"
     assert set(actual.keys()) == set(expected.keys()), (

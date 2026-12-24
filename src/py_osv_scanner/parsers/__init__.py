@@ -7,27 +7,27 @@ import warnings
 from collections.abc import Callable
 from pathlib import Path
 
-from osv_py.models import ExtractedPackage
-from osv_py.parsers.dotnet import parse_packages_lock_json
-from osv_py.parsers.go import parse_go_mod, parse_go_sum
-from osv_py.parsers.java import parse_gradle_lockfile, parse_pom_xml
-from osv_py.parsers.javascript import (
+from py_osv_scanner.models import ExtractedPackage
+from py_osv_scanner.parsers.dotnet import parse_packages_lock_json
+from py_osv_scanner.parsers.go import parse_go_mod, parse_go_sum
+from py_osv_scanner.parsers.java import parse_gradle_lockfile, parse_pom_xml
+from py_osv_scanner.parsers.javascript import (
     parse_bun_lock,
     parse_package_lock_json,
     parse_pnpm_lock_yaml,
     parse_yarn_lock,
 )
-from osv_py.parsers.php import parse_composer_lock
-from osv_py.parsers.python import (
+from py_osv_scanner.parsers.php import parse_composer_lock
+from py_osv_scanner.parsers.python import (
     parse_pdm_lock,
     parse_pipfile_lock,
     parse_poetry_lock,
     parse_requirements_txt,
     parse_uv_lock,
 )
-from osv_py.parsers.ruby import parse_gemfile_lock
-from osv_py.parsers.rust import parse_cargo_lock
-from osv_py.parsers.tier2 import (
+from py_osv_scanner.parsers.ruby import parse_gemfile_lock
+from py_osv_scanner.parsers.rust import parse_cargo_lock
+from py_osv_scanner.parsers.tier2 import (
     parse_conan_lock,
     parse_mix_lock,
     parse_pubspec_lock,

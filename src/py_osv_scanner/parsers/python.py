@@ -15,7 +15,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from osv_py.models import ExtractedPackage
+from py_osv_scanner.models import ExtractedPackage
 
 _PYPI_NORM_RE = re.compile(r"[-_.]+")
 _REQ_SPEC_RE = re.compile(
@@ -92,13 +92,12 @@ def parse_uv_lock(content: str, source_path: str = "") -> list[ExtractedPackage]
         raw_version = entry.get("version")
         if not isinstance(raw_name, str) or not raw_name.strip():
             continue
-        if not isinstance(raw_version, str) or not raw_version.strip():
-            continue
+        version = raw_version.strip() if isinstance(raw_version, str) else ""
         packages.append(
             ExtractedPackage(
                 ecosystem="PyPI",
                 name=normalize_pypi_name(raw_name),
-                version=raw_version.strip(),
+                version=version,
                 source_path=source_path,
             )
         )

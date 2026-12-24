@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-import osv_py
+import py_osv_scanner
 
 MOCK_RECORDS: dict[str, dict[str, Any]] = {
     "PYSEC-2019-217": {
@@ -169,8 +169,8 @@ def test_e2e_multi_ecosystem_scan_and_osv_json_parity(
     (tmp_path / "node_modules" / "ignored").mkdir(parents=True)
     (tmp_path / "node_modules" / "ignored" / "package-lock.json").write_text("{}", encoding="utf-8")
 
-    scan_result = osv_py.scan_directory(tmp_path, api_base_url=realistic_mock_osv)
-    report = osv_py.to_osv_scanner_json(scan_result)
+    scan_result = py_osv_scanner.scan_directory(tmp_path, api_base_url=realistic_mock_osv)
+    report = py_osv_scanner.to_osv_scanner_json(scan_result)
 
     assert len(report["results"]) == 3
     by_source = {r["source"]["path"]: r for r in report["results"]}

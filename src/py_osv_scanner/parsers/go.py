@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from osv_py.models import ExtractedPackage
+from py_osv_scanner.models import ExtractedPackage
 
 
 def _strip_go_comment(line: str) -> str:

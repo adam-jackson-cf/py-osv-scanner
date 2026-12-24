@@ -41,8 +41,7 @@ classifiers = [
 dependencies = []
 
 [project.scripts]
-py-osv-scanner = "osv_py.cli:main"
-osv-py = "osv_py.cli:main"
+py-osv-scanner = "py_osv_scanner.cli:main"
 
 [dependency-groups]
 dev = [
@@ -53,20 +52,20 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/adam-jackson-cf/osv-py"
-Repository = "https://github.com/adam-jackson-cf/osv-py"
-Issues = "https://github.com/adam-jackson-cf/osv-py/issues"
-Changelog = "https://github.com/adam-jackson-cf/osv-py/blob/main/CHANGELOG.md"
+Homepage = "https://github.com/adam-jackson-cf/py-osv-scanner"
+Repository = "https://github.com/adam-jackson-cf/py-osv-scanner"
+Issues = "https://github.com/adam-jackson-cf/py-osv-scanner/issues"
+Changelog = "https://github.com/adam-jackson-cf/py-osv-scanner/blob/main/CHANGELOG.md"
 
 [tool.hatch.version]
-path = "src/osv_py/__init__.py"
+path = "src/py_osv_scanner/__init__.py"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/osv_py"]
+packages = ["src/py_osv_scanner"]
 
 [tool.hatch.build.targets.sdist]
 include = [
-  "/src/osv_py",
+  "/src/py_osv_scanner",
   "/tests",
   "/README.md",
   "/LICENSE",
@@ -95,11 +94,11 @@ select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
 ignore = ["E501"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["osv_py", "tests"]
+known-first-party = ["py_osv_scanner", "tests"]
 
 [tool.mypy]
 python_version = "3.12"
 strict = true
 warn_unreachable = true
-packages = ["osv_py"]
+packages = ["py_osv_scanner"]
 mypy_path = "src"

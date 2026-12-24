@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from osv_py.models import ExtractedPackage
+from py_osv_scanner.models import ExtractedPackage
 
 _GEM_SPEC_RE = re.compile(r"^    ([A-Za-z0-9_.-]+)\s+\(([^)]+)\)\s*$")
 _SPEC_SECTIONS = frozenset({"GEM", "GIT", "PATH"})

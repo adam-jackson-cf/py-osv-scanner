@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from typing import Any
 
-from osv_py.cvss4 import cvss4_base_score as cvss4_base_score
+from py_osv_scanner.cvss4 import cvss4_base_score as cvss4_base_score
 
 _CVSS3_WEIGHTS: dict[str, dict[str, float]] = {
     "AV": {"N": 0.85, "A": 0.62, "L": 0.55, "P": 0.2},

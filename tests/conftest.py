@@ -1,4 +1,4 @@
-"""Pytest configuration and shared fixtures for osv-py."""
+"""Pytest configuration and shared fixtures for py-osv-scanner."""
 
 from __future__ import annotations
 

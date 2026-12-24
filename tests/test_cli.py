@@ -1,4 +1,4 @@
-"""Tests for the py-osv-scanner / osv-py CLI."""
+"""Tests for the py-osv-scanner CLI."""
 
 from __future__ import annotations
 
@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from osv_py import __version__
-from osv_py.cli import main
+from py_osv_scanner import __version__
+from py_osv_scanner.cli import main
 
 
 def test_cli_version(capsys: pytest.CaptureFixture[str]) -> None:

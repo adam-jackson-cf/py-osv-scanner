@@ -8,12 +8,12 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from osv_py import __version__
-from osv_py.client import OsvClientError
-from osv_py.grouping import to_osv_scanner_json
-from osv_py.models import ExtractedPackage, ScanResult, SourceResult
-from osv_py.parsers import UnsupportedLockfileError, extract_packages
-from osv_py.scanner import OfflineScanError, scan_directory, scan_lockfiles
+from py_osv_scanner import __version__
+from py_osv_scanner.client import OsvClientError
+from py_osv_scanner.grouping import to_osv_scanner_json
+from py_osv_scanner.models import ExtractedPackage, ScanResult, SourceResult
+from py_osv_scanner.parsers import UnsupportedLockfileError, extract_packages
+from py_osv_scanner.scanner import OfflineScanError, scan_directory, scan_lockfiles
 
 
 def _build_parser() -> argparse.ArgumentParser:

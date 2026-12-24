@@ -7,17 +7,17 @@ import time
 
 import pytest
 
-from osv_py.parsers.go import parse_go_mod
-from osv_py.parsers.java import parse_pom_xml
-from osv_py.parsers.javascript import (
+from py_osv_scanner.parsers.go import parse_go_mod
+from py_osv_scanner.parsers.java import parse_pom_xml
+from py_osv_scanner.parsers.javascript import (
     parse_bun_lock,
     parse_package_lock_json,
     parse_pnpm_lock_yaml,
     parse_yarn_lock,
 )
-from osv_py.parsers.python import parse_requirements_txt
-from osv_py.parsers.ruby import parse_gemfile_lock
-from osv_py.parsers.rust import parse_cargo_lock
+from py_osv_scanner.parsers.python import parse_requirements_txt
+from py_osv_scanner.parsers.ruby import parse_gemfile_lock
+from py_osv_scanner.parsers.rust import parse_cargo_lock
 
 
 def test_perf_10k_package_lock_json_under_250ms() -> None:

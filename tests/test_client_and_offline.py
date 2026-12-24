@@ -12,16 +12,16 @@ from typing import Any
 
 import pytest
 
-from osv_py.client import (
+from py_osv_scanner.client import (
     OfflineOsvStore,
     OsvClient,
     OsvClientError,
     resolve_api_base_url,
     validate_api_base_url,
 )
-from osv_py.models import ExtractedPackage
-from osv_py.scanner import OfflineScanError, scan_lockfiles
-from osv_py.versions import compare_versions, is_version_affected
+from py_osv_scanner.models import ExtractedPackage
+from py_osv_scanner.scanner import OfflineScanError, scan_lockfiles
+from py_osv_scanner.versions import compare_versions, is_version_affected
 
 
 class _MockOsvState:

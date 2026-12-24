@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from osv_py.client import (
+from py_osv_scanner.client import (
     DEFAULT_OSV_API_URL,
     OfflineOsvStore,
     OsvClient,
@@ -11,14 +11,14 @@ from osv_py.client import (
     resolve_api_base_url,
     validate_api_base_url,
 )
-from osv_py.cvss import (
+from py_osv_scanner.cvss import (
     cvss2_base_score,
     cvss3_base_score,
     cvss4_base_score,
     cvss_score_to_severity,
     cvss_vector_base_score,
 )
-from osv_py.grouping import (
+from py_osv_scanner.grouping import (
     build_advisory_groups,
     fixed_versions_for_package,
     group_severity,
@@ -26,7 +26,7 @@ from osv_py.grouping import (
     to_osv_scanner_json,
     union_by_alias,
 )
-from osv_py.models import (
+from py_osv_scanner.models import (
     AdvisoryGroup,
     ExtractedPackage,
     PackageResult,
@@ -34,7 +34,7 @@ from osv_py.models import (
     SourceResult,
     build_purl,
 )
-from osv_py.parsers import (
+from py_osv_scanner.parsers import (
     GO_MANIFEST_NAME,
     LOCKFILE_NAMES,
     REQUIREMENTS_PATTERN,
@@ -42,7 +42,7 @@ from osv_py.parsers import (
     extract_packages,
     is_supported_lockfile,
 )
-from osv_py.scanner import (
+from py_osv_scanner.scanner import (
     DEFAULT_EXCLUDED_DIRS,
     OfflineScanError,
     discover_lockfiles,

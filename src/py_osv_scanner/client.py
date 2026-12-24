@@ -16,9 +16,9 @@ from pathlib import Path
 from typing import Any, Protocol
 from urllib.parse import quote, urlparse
 
-from osv_py.models import ExtractedPackage
-from osv_py.parsers.python import normalize_pypi_name
-from osv_py.versions import is_version_affected
+from py_osv_scanner.models import ExtractedPackage
+from py_osv_scanner.parsers.python import normalize_pypi_name
+from py_osv_scanner.versions import is_version_affected
 
 DEFAULT_OSV_API_URL = "https://api.osv.dev"
 DEFAULT_BATCH_SIZE = 1000
@@ -168,7 +168,7 @@ class OsvClient:
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {
             "Accept": "application/json",
-            "User-Agent": "osv-py/0.1.0",
+            "User-Agent": "py-osv-scanner/0.1.0",
         }
         if body is not None:
             headers["Content-Type"] = "application/json"

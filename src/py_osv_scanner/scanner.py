@@ -7,10 +7,10 @@ import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
-from osv_py.client import OfflineOsvStore, OsvClient, VulnerabilitySource
-from osv_py.grouping import build_advisory_groups
-from osv_py.models import ExtractedPackage, PackageResult, ScanResult, SourceResult
-from osv_py.parsers import (
+from py_osv_scanner.client import OfflineOsvStore, OsvClient, VulnerabilitySource
+from py_osv_scanner.grouping import build_advisory_groups
+from py_osv_scanner.models import ExtractedPackage, PackageResult, ScanResult, SourceResult
+from py_osv_scanner.parsers import (
     GO_MANIFEST_NAME,
     extract_packages,
     is_supported_lockfile,

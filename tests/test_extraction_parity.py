@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from osv_py.parsers import extract_packages
+from py_osv_scanner.parsers import extract_packages
 from tests.oracle import oracle_extract_tuples
 
 FIXTURE_CASES: list[tuple[str, dict[str, str], str, str | None]] = [
@@ -22,6 +22,10 @@ requires-python = ">=3.12"
 name = "My_Local.App"
 version = "0.1.0"
 source = { editable = "." }
+
+[[package]]
+name = "dynamic-editable-dep"
+source = { editable = "../dynamic-dep" }
 
 [[package]]
 name = "virtual-workspace-root"
@@ -564,8 +568,8 @@ def test_tier1_extraction_parity_against_osv_scanner(
     oracle_target = tmp_path if mode == "dir" else primary_file
     expected = oracle_extract_tuples(oracle_target, mode=mode, lockfile_spec=spec)
 
-    osv_py_input: str | Path = spec if spec else primary_file
-    actual = {pkg.identity for pkg in extract_packages(osv_py_input)}
+    py_osv_scanner_input: str | Path = spec if spec else primary_file
+    actual = {pkg.identity for pkg in extract_packages(py_osv_scanner_input)}
 
     missing = expected - actual
     spurious = actual - expected

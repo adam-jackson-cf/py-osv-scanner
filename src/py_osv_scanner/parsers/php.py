@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from osv_py.models import ExtractedPackage
+from py_osv_scanner.models import ExtractedPackage
 
 
 def parse_composer_lock(content: str, source_path: str = "") -> list[ExtractedPackage]:

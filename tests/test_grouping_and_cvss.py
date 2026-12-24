@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import pytest
 
-from osv_py.cvss import (
+from py_osv_scanner.cvss import (
     cvss2_base_score,
     cvss3_base_score,
     cvss4_base_score,
     cvss_score_to_severity,
     cvss_vector_base_score,
 )
-from osv_py.grouping import (
+from py_osv_scanner.grouping import (
     build_advisory_groups,
     fixed_versions_for_package,
     group_severity,
@@ -19,7 +19,7 @@ from osv_py.grouping import (
     to_osv_scanner_json,
     union_by_alias,
 )
-from osv_py.models import ExtractedPackage, PackageResult, ScanResult, SourceResult
+from py_osv_scanner.models import ExtractedPackage, PackageResult, ScanResult, SourceResult
 
 
 @pytest.mark.parametrize(

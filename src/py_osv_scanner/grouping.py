@@ -5,13 +5,13 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from osv_py.cvss import (
+from py_osv_scanner.cvss import (
     cvss_score_to_severity,
     parse_numeric_score,
     score_from_severity_entry,
 )
-from osv_py.models import AdvisoryGroup, ScanResult
-from osv_py.parsers.python import normalize_pypi_name
+from py_osv_scanner.models import AdvisoryGroup, ScanResult
+from py_osv_scanner.parsers.python import normalize_pypi_name
 
 _DATABASE_SEVERITY: dict[str, str] = {
     "CRITICAL": "critical",

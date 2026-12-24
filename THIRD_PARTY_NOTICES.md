@@ -2,7 +2,7 @@
 
 ## FIRST CVSS v4.0 Reference Lookup Table and Scoring Algorithm
 
-`src/osv_py/cvss4.py` incorporates the official CVSS v4.0 MacroVector lookup
+`src/py_osv_scanner/cvss4.py` incorporates the official CVSS v4.0 MacroVector lookup
 table and scoring algorithm from the FIRST.org `cvss-v4-calculator` reference
 implementation:
 

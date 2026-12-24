@@ -33,17 +33,17 @@ jobs:
         run: |
           uv run python - <<'PY'
           import os
-          import osv_py
+          import py_osv_scanner
 
           tag = os.environ["TAG_NAME"]
-          expected = f"v{osv_py.__version__}"
-          assert tag == expected, f"Release tag {tag!r} does not match osv_py.__version__ ({expected!r})"
-          print(f"Verified tag {tag} matches package version {osv_py.__version__}")
+          expected = f"v{py_osv_scanner.__version__}"
+          assert tag == expected, f"Release tag {tag!r} does not match py_osv_scanner.__version__ ({expected!r})"
+          print(f"Verified tag {tag} matches package version {py_osv_scanner.__version__}")
           PY
       - name: Run lint, typecheck, and tests
         run: |
           uv run ruff check src tests
-          uv run mypy --strict src/osv_py
+          uv run mypy --strict src/py_osv_scanner
           uv run pytest -v
       - name: Build sdist and wheel
         run: uv build

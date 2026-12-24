@@ -1,4 +1,4 @@
-# py-osv-scanner (`osv_py`)
+# py-osv-scanner
 
 Pure-Python 3.12+ lockfile parser, CLI, and OSV vulnerability client with **zero third-party runtime dependencies** and differential parity verified directly against Google's `osv-scanner` Go binary.
 
@@ -23,7 +23,7 @@ uv add py-osv-scanner
 uvx py-osv-scanner scan .
 ```
 
-The Python import package is `osv_py`, and both `py-osv-scanner` and `osv-py` console commands are installed.
+The Python import package is `py_osv_scanner`, and the console command is `py-osv-scanner`.
 
 ## Supported Lockfiles & Manifests
 
@@ -66,16 +66,16 @@ py-osv-scanner scan --offline --offline-db /var/lib/osv-db .
 py-osv-scanner extract uv.lock package-lock.json --format json
 ```
 
-You can also invoke the CLI via `python -m osv_py ...`.
+You can also invoke the CLI via `python -m py_osv_scanner ...`.
 
 ## Python API Quick Start
 
 ### 1. Offline Lockfile Extraction (Zero Network)
 
 ```python
-import osv_py
+import py_osv_scanner
 
-packages = osv_py.extract_packages("uv.lock")
+packages = py_osv_scanner.extract_packages("uv.lock")
 for pkg in packages:
     print(pkg.ecosystem, pkg.name, pkg.version, pkg.purl)
 ```
@@ -83,32 +83,32 @@ for pkg in packages:
 ### 2. Scan Explicit Lockfiles or a Directory
 
 ```python
-import osv_py
+import py_osv_scanner
 
 # Scan specific lockfiles (compatible with osv-scanner "format:path" specs)
-result = osv_py.scan_lockfiles(
+result = py_osv_scanner.scan_lockfiles(
     lockfiles=["uv.lock", "requirements.txt:requirements-dev.txt"],
     source_roots=["services/api"],  # scans go.mod
     base_dir=".",
 )
 
 # Exact osv-scanner --format json schema
-report = osv_py.to_osv_scanner_json(result)
+report = py_osv_scanner.to_osv_scanner_json(result)
 ```
 
 ### 3. Enterprise Mirror & Air-Gap Offline Mode
 
 ```python
-import osv_py
+import py_osv_scanner
 
 # Enterprise HTTPS mirror (also read from ENAIBLE_OSV_API_URL or OSV_API_URL)
-result = osv_py.scan_directory(
+result = py_osv_scanner.scan_directory(
     ".",
     api_base_url="https://osv-mirror.internal.corp",
 )
 
 # Fully offline scan against local OSV ecosystem archives (<db>/<Ecosystem>/all.zip or *.json)
-offline_result = osv_py.scan_directory(
+offline_result = py_osv_scanner.scan_directory(
     ".",
     offline=True,
     offline_db_path="/var/lib/osv-db",
@@ -120,15 +120,15 @@ offline_result = osv_py.scan_directory(
 `to_osv_scanner_json(result)` produces the exact `{"results": [{"source": ..., "packages": [{"package": ..., "vulnerabilities": [...], "groups": [...]}]}]}` schema consumed by `enaible-analyzers`:
 
 ```python
-import osv_py
+import py_osv_scanner
 
-scan_result = osv_py.scan_lockfiles(
+scan_result = py_osv_scanner.scan_lockfiles(
     lockfiles=scan_inputs.lockfiles,
     source_roots=scan_inputs.source_roots,
     base_dir=scan_root,
     timeout_seconds=self.config.timeout_seconds,
 )
-payload = osv_py.to_osv_scanner_json(scan_result)
+payload = py_osv_scanner.to_osv_scanner_json(scan_result)
 findings = self._convert_results(payload, scan_root)
 ```
 
@@ -146,8 +146,8 @@ findings = self._convert_results(payload, scan_root)
 ./checks/run.sh --tier ci --live-oracle
 ```
 
-Releases are published automatically to PyPI via GitHub Actions **Trusted Publishing (OIDC)** when a GitHub Release is published (see [`.github/workflows/publish.yml`](https://github.com/adam-jackson-cf/osv-py/blob/main/.github/workflows/publish.yml)).
+Releases are published automatically to PyPI via GitHub Actions **Trusted Publishing (OIDC)** when a GitHub Release is published (see [`.github/workflows/publish.yml`](https://github.com/adam-jackson-cf/py-osv-scanner/blob/main/.github/workflows/publish.yml)).
 
 ## License
 
-MIT — see [LICENSE](https://github.com/adam-jackson-cf/osv-py/blob/main/LICENSE) and [THIRD_PARTY_NOTICES.md](https://github.com/adam-jackson-cf/osv-py/blob/main/THIRD_PARTY_NOTICES.md).
+MIT — see [LICENSE](https://github.com/adam-jackson-cf/py-osv-scanner/blob/main/LICENSE) and [THIRD_PARTY_NOTICES.md](https://github.com/adam-jackson-cf/py-osv-scanner/blob/main/THIRD_PARTY_NOTICES.md).
