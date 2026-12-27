@@ -2031,3 +2031,57 @@ def test_requirements_txt_include_confined_to_scan_root(tmp_path: Path) -> None:
         ("PyPI", "requests", "2.31.0", False),
         ("PyPI", "click", "8.1.7", False),
     }
+
+
+def test_pom_xml_same_pom_duplicate_scopes_promote_non_dev(tmp_path: Path) -> None:
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>dup-scopes</artifactId>
+  <version>1.0.0</version>
+  <dependencies>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>2.0.12</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>2.0.12</version>
+    </dependency>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+      <version>33.1.0-jre</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+      <version>33.1.0-jre</version>
+      <scope>runtime</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>5.10.2</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+</project>
+""",
+        encoding="utf-8",
+    )
+    actual = {
+        (p.ecosystem, p.name, p.version, p.is_dev) for p in extract_packages(pom)
+    }
+    assert actual == {
+        ("Maven", "org.slf4j:slf4j-api", "2.0.12", False),
+        ("Maven", "com.google.guava:guava", "33.1.0-jre", False),
+        ("Maven", "org.junit.jupiter:junit-jupiter", "5.10.2", True),
+    }

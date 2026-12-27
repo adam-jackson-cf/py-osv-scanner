@@ -438,10 +438,12 @@ def cvss4_base_score(vector: str) -> float | None:
     if any(req not in metrics for req in _REQUIRED_CVSS4_METRICS):
         return None
 
-    # Validate required metric values exist in level tables
-    for metric_name in ("AV", "AC", "AT", "PR", "UI", "VC", "VI", "VA", "SC", "SI", "SA"):
-        if _m(metrics, metric_name) not in _CVSS4_LEVELS[metric_name]:
+    # Validate all metric values present in level tables (including CR, IR, AR and M* overrides)
+    for metric_name, table in _CVSS4_LEVELS.items():
+        if _m(metrics, metric_name) not in table:
             return None
+    if "E" in metrics and metrics["E"] not in ("X", "A", "P", "U"):
+        return None
 
     if all(_m(metrics, m_name) == "N" for m_name in ("VC", "VI", "VA", "SC", "SI", "SA")):
         return 0.0

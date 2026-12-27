@@ -62,6 +62,11 @@ def test_cvss2_base_scores(vector: str, expected: float | None) -> None:
         ("CVSS:4.0/AV:A/AC:L/AT:P/PR:H/UI:N/VC:H/VI:N/VA:N/SC:N/SI:N/SA:N", 5.7),
         ("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:N/VI:L/VA:L/SC:H/SI:H/SA:H/E:P", 6.9),
         ("CVSS:4.0/AV:L/AC:H/AT:P/PR:H/UI:A/VC:N/VI:N/VA:N/SC:N/SI:N/SA:N", 0.0),
+        ("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/CR:INVALID", None),
+        ("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/IR:BOGUS", None),
+        ("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/AR:NOPE", None),
+        ("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/E:INVALID", None),
+        ("CVSS:4.0/AV:N/AC:L/AT:N/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N/MAV:INVALID", None),
         ("CVSS:4.0/AV:N/AC:L", None),
         ("CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H", None),
     ],
@@ -256,3 +261,51 @@ def test_fixed_versions_case_insensitive_nuget_and_crates_io() -> None:
     assert len(crates_groups) == 1
     assert crates_groups[0].fixed_versions == ("1.0.115",)
     assert fixed_versions_for_package(crates_vulns, "unrelated_crate", "crates.io") == []
+
+
+def test_fixed_versions_skips_git_ranges_and_cross_ecosystem_entries() -> None:
+    vuln = {
+        "id": "CVE-2026-9999",
+        "affected": [
+            {
+                "package": {"name": "requests", "ecosystem": "PyPI"},
+                "ranges": [
+                    {
+                        "type": "ECOSYSTEM",
+                        "events": [{"introduced": "2.0.0"}, {"fixed": "2.31.0"}],
+                    },
+                    {
+                        "type": "GIT",
+                        "repo": "https://github.com/psf/requests",
+                        "events": [
+                            {"introduced": "0"},
+                            {"fixed": "deadbeef1234567890abcdef1234567890abcdef"},
+                        ],
+                    },
+                ],
+            },
+            {
+                "package": {"name": "requests", "ecosystem": "Debian:12"},
+                "ranges": [
+                    {
+                        "type": "ECOSYSTEM",
+                        "events": [{"introduced": "0"}, {"fixed": "2.28.1+dfsg-1+deb12u1"}],
+                    }
+                ],
+            },
+            {
+                "package": {"name": "requests", "ecosystem": "npm"},
+                "ranges": [
+                    {
+                        "type": "SEMVER",
+                        "events": [{"introduced": "0"}, {"fixed": "9.9.9"}],
+                    }
+                ],
+            },
+        ],
+    }
+    assert fixed_versions_for_package([vuln], "requests", "PyPI") == ["2.31.0"]
+    assert fixed_versions_for_package([vuln], "requests", "npm") == ["9.9.9"]
+    groups = build_advisory_groups([vuln], "requests", "PyPI")
+    assert len(groups) == 1
+    assert groups[0].fixed_versions == ("2.31.0",)

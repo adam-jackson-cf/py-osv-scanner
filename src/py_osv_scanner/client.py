@@ -609,7 +609,12 @@ class OsvClient:
     def _cache_path(self, vuln_id: str) -> Path | None:
         if self.cache_dir is None:
             return None
-        digest = hashlib.sha256(vuln_id.encode("utf-8")).hexdigest()
+        raw = json.dumps(
+            {"api": self.api_base_url, "id": vuln_id},
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
         return self.cache_dir / f"{digest}.json"
 
     def _batch_cache_path(self, queries: list[dict[str, Any]]) -> Path | None:
@@ -835,12 +840,14 @@ class OfflineOsvStore:
         if not self.db_path.exists():
             raise FileNotFoundError(f"Offline OSV database path not found: {self.db_path}")
         self._index: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self._indexed_ids: dict[tuple[str, str], set[str]] = {}
         self._loaded_ecosystems: set[str] = set()
         self._loaded_all = False
 
     def _index_record(self, record: dict[str, Any]) -> None:
         if record.get("withdrawn"):
             return
+        vid = str(record.get("id") or "")
         seen_keys: set[tuple[str, str]] = set()
         for affected in record.get("affected", []) or []:
             if not isinstance(affected, dict):
@@ -855,6 +862,11 @@ class OfflineOsvStore:
             key = _canonical_index_key(eco, name)
             if key not in seen_keys:
                 seen_keys.add(key)
+                bucket_ids = self._indexed_ids.setdefault(key, set())
+                if vid and vid in bucket_ids:
+                    continue
+                if vid:
+                    bucket_ids.add(vid)
                 self._index.setdefault(key, []).append(record)
 
     def _load_zip(self, zip_path: Path) -> None:
@@ -912,6 +924,8 @@ class OfflineOsvStore:
                 self._loaded_all = True
                 return
             self._load_json_dir(self.db_path)
+            self._loaded_all = True
+            return
 
         self._loaded_ecosystems.add(eco_key)
 

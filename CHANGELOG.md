@@ -5,6 +5,15 @@ All notable changes to `py-osv-scanner` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-27
+
+### Fixed
+- **Offline loose-JSON directory loading:** `OfflineOsvStore._ensure_loaded` now marks `_loaded_all = True` after loading a top-level loose-JSON directory and deduplicates indexed advisories per `(ecosystem, name)` by advisory ID, preventing repeated reloads and duplicate advisories across ecosystems.
+- **Fixed-version filtering:** `fixed_versions_for_package` now filters `affected[].package.ecosystem` against the target ecosystem and skips `type == "GIT"` ranges so commit SHAs and cross-ecosystem versions are never leaked.
+- **Mirror-isolated advisory disk cache:** `OsvClient._cache_path` now keys per-advisory cache files by `(api_base_url, vuln_id)` so mirrors sharing a `cache_dir` never collide.
+- **CVSS v4.0 environmental/threat metric validation:** `cvss4_base_score` now validates all `_CVSS4_LEVELS` metrics (including `CR`, `IR`, `AR`, and `M*` overrides) and `E`, returning `None` instead of raising `KeyError` on invalid metric values.
+- **Maven `pom.xml` duplicate-scope deduplication:** `parse_pom_xml` now deduplicates by package identity promoting `is_dev=False` over `is_dev=True` when the same dependency appears in both `test` and compile/runtime scopes.
+
 ## [0.2.1] - 2026-12-27
 
 ### Fixed

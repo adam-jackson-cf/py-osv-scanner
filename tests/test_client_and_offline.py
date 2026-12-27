@@ -899,3 +899,172 @@ def test_offline_osv_store_does_not_false_positive_on_bracket_or_range_versions(
         for s in clean_scan.results
         for p in s.packages
     ] == [("Newtonsoft.Json", "13.0.3", 0)]
+
+
+def test_offline_osv_store_loose_json_dir_loads_once_without_duplicates(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Loose JSON directory loads once across multiple ecosystems and never duplicates advisories."""
+    db_root = tmp_path / "loose-db"
+    db_root.mkdir()
+    advisories = [
+        (
+            "PYSEC-2023-74.json",
+            {
+                "id": "PYSEC-2023-74",
+                "affected": [
+                    {
+                        "package": {"ecosystem": "PyPI", "name": "requests"},
+                        "ranges": [
+                            {
+                                "type": "ECOSYSTEM",
+                                "events": [{"introduced": "2.0.0"}, {"fixed": "2.31.0"}],
+                            }
+                        ],
+                    }
+                ],
+            },
+        ),
+        (
+            "GHSA-npm-1.json",
+            {
+                "id": "GHSA-npm-1",
+                "affected": [
+                    {
+                        "package": {"ecosystem": "npm", "name": "lodash"},
+                        "ranges": [
+                            {
+                                "type": "SEMVER",
+                                "events": [{"introduced": "0"}, {"fixed": "4.17.21"}],
+                            }
+                        ],
+                    }
+                ],
+            },
+        ),
+        (
+            "GO-2023-2102.json",
+            {
+                "id": "GO-2023-2102",
+                "affected": [
+                    {
+                        "package": {"ecosystem": "Go", "name": "golang.org/x/net"},
+                        "ranges": [
+                            {
+                                "type": "SEMVER",
+                                "events": [{"introduced": "0"}, {"fixed": "0.17.0"}],
+                            }
+                        ],
+                    }
+                ],
+            },
+        ),
+        # Duplicate advisory ID in a second file must also be deduplicated
+        (
+            "PYSEC-2023-74-copy.json",
+            {
+                "id": "PYSEC-2023-74",
+                "affected": [
+                    {
+                        "package": {"ecosystem": "PyPI", "name": "requests"},
+                        "ranges": [
+                            {
+                                "type": "ECOSYSTEM",
+                                "events": [{"introduced": "2.0.0"}, {"fixed": "2.31.0"}],
+                            }
+                        ],
+                    }
+                ],
+            },
+        ),
+    ]
+    for fname, payload in advisories:
+        (db_root / fname).write_text(json.dumps(payload), encoding="utf-8")
+
+    store = OfflineOsvStore(db_root)
+    load_calls = 0
+    orig_load = store._load_json_dir
+
+    def counted_load(directory: Path) -> None:
+        nonlocal load_calls
+        load_calls += 1
+        orig_load(directory)
+
+    monkeypatch.setattr(store, "_load_json_dir", counted_load)
+
+    result = store.query_packages(
+        [
+            ExtractedPackage(ecosystem="PyPI", name="requests", version="2.30.0"),
+            ExtractedPackage(ecosystem="npm", name="lodash", version="4.17.20"),
+            ExtractedPackage(ecosystem="Go", name="golang.org/x/net", version="0.16.0"),
+        ]
+    )
+    assert load_calls == 1
+    assert {ident: [v["id"] for v in vulns] for ident, vulns in result.items()} == {
+        ("PyPI", "requests", "2.30.0"): ["PYSEC-2023-74"],
+        ("npm", "lodash", "4.17.20"): ["GHSA-npm-1"],
+        ("Go", "golang.org/x/net", "0.16.0"): ["GO-2023-2102"],
+    }
+
+
+def test_osv_client_advisory_cache_isolated_by_api_base_url(tmp_path: Path) -> None:
+    """Per-advisory cache files key by api_base_url so mirrors sharing cache_dir do not collide."""
+
+    def start_mirror(summary: str) -> tuple[ThreadingHTTPServer, str, list[str]]:
+        hits: list[str] = []
+
+        class MirrorHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                _ = (format, args)
+
+            def do_GET(self) -> None:
+                vid = self.path[len("/v1/vulns/") :]
+                hits.append(vid)
+                body = json.dumps({"id": vid, "summary": summary}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MirrorHandler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}", hits
+
+    srv_a, url_a, hits_a = start_mirror("From mirror A")
+    srv_b, url_b, hits_b = start_mirror("From mirror B")
+    try:
+        cache_dir = tmp_path / "shared-cache"
+        with (
+            OsvClient(api_base_url=url_a, cache_dir=cache_dir, max_retries=0) as client_a,
+            OsvClient(api_base_url=url_b, cache_dir=cache_dir, max_retries=0) as client_b,
+        ):
+            assert client_a.fetch_vulnerability("GHSA-shared-1") == {
+                "id": "GHSA-shared-1",
+                "summary": "From mirror A",
+            }
+            assert client_b.fetch_vulnerability("GHSA-shared-1") == {
+                "id": "GHSA-shared-1",
+                "summary": "From mirror B",
+            }
+            assert hits_a == ["GHSA-shared-1"]
+            assert hits_b == ["GHSA-shared-1"]
+
+            # Second fetch for each mirror hits its own isolated cache entry (0 new GETs)
+            assert client_a.fetch_vulnerability("GHSA-shared-1") == {
+                "id": "GHSA-shared-1",
+                "summary": "From mirror A",
+            }
+            assert client_b.fetch_vulnerability("GHSA-shared-1") == {
+                "id": "GHSA-shared-1",
+                "summary": "From mirror B",
+            }
+            assert hits_a == ["GHSA-shared-1"]
+            assert hits_b == ["GHSA-shared-1"]
+    finally:
+        srv_a.shutdown()
+        srv_a.server_close()
+        srv_b.shutdown()
+        srv_b.server_close()

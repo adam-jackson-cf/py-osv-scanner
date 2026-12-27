@@ -396,8 +396,8 @@ def parse_pom_xml(
         visited=frozenset(initial_visited),
     )
 
-    seen: set[tuple[str, str, str]] = set()
-    packages: list[ExtractedPackage] = []
+    by_identity: dict[tuple[str, str, str], ExtractedPackage] = {}
+    order: list[tuple[str, str, str]] = []
     for gid, aid, raw_ver, scope in raw_deps:
         resolved_gid = _interpolate(gid, props)
         resolved_aid = _interpolate(aid, props)
@@ -414,11 +414,14 @@ def parse_pom_xml(
             source_path=source_path,
             is_dev=(scope == "test"),
         )
-        if pkg.identity not in seen:
-            seen.add(pkg.identity)
-            packages.append(pkg)
+        existing = by_identity.get(pkg.identity)
+        if existing is None:
+            by_identity[pkg.identity] = pkg
+            order.append(pkg.identity)
+        elif existing.is_dev and not pkg.is_dev:
+            by_identity[pkg.identity] = pkg
 
-    return packages
+    return [by_identity[ident] for ident in order]
 
 
 def parse_gradle_lockfile(content: str, source_path: str = "") -> list[ExtractedPackage]:

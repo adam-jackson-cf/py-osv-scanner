@@ -87,6 +87,7 @@ def fixed_versions_for_package(
 ) -> list[str]:
     """Extract sorted unique fixed versions from OSV affected[].ranges[].events."""
     fixed: set[str] = set()
+    target_eco = ecosystem.strip().lower() if ecosystem is not None else None
     for member in members:
         for affected in member.get("affected", []) or []:
             if not isinstance(affected, dict):
@@ -94,6 +95,14 @@ def fixed_versions_for_package(
             affected_pkg = affected.get("package") or {}
             if not isinstance(affected_pkg, dict):
                 affected_pkg = {}
+            aff_eco = affected_pkg.get("ecosystem")
+            if (
+                target_eco
+                and aff_eco is not None
+                and str(aff_eco).strip()
+                and str(aff_eco).strip().lower() != target_eco
+            ):
+                continue
             aff_name = affected_pkg.get("name")
             if not _package_name_matches(
                 str(aff_name) if aff_name is not None else None, package_name, ecosystem
@@ -101,6 +110,8 @@ def fixed_versions_for_package(
                 continue
             for version_range in affected.get("ranges", []) or []:
                 if not isinstance(version_range, dict):
+                    continue
+                if str(version_range.get("type") or "").strip().upper() == "GIT":
                     continue
                 for event in version_range.get("events", []) or []:
                     if isinstance(event, dict) and event.get("fixed"):
