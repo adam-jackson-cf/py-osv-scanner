@@ -5,6 +5,11 @@ All notable changes to `py-osv-scanner` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.3] - 2026-12-27
+
+### Security
+- **Secondary manifest symlink confinement:** Enforced resolved-file `scan_root` containment before reading secondary manifests in Maven (`index_repo_poms`), `.NET` (`_load_ancestor_build_props` and `_load_ancestor_cpm`), and Rust (`_load_ancestor_workspace_deps`) so symlinked `pom.xml`, `Directory.Packages.props`, `Directory.Build.props`, and ancestor `Cargo.toml` files escaping `scan_root` are skipped.
+
 ## [0.2.2] - 2026-12-27
 
 ### Fixed

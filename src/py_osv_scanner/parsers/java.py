@@ -95,13 +95,18 @@ def index_repo_poms(
     for current_str, dirnames, filenames in os.walk(resolved_root, topdown=True):
         dirnames[:] = sorted(d for d in dirnames if d not in excluded_dirs)
         if "pom.xml" in filenames:
-            candidates.append((Path(current_str) / "pom.xml").resolve(strict=False))
+            candidate = (Path(current_str) / "pom.xml").resolve(strict=False)
+            if _is_within_root(candidate, resolved_root):
+                candidates.append(candidate)
 
     parsed_roots: dict[Path, ET.Element | None] = {}
     props_cache: dict[Path, dict[str, str]] = {}
 
     def get_root(pom_path: Path) -> ET.Element | None:
         if pom_path not in parsed_roots:
+            if not _is_within_root(pom_path, resolved_root):
+                parsed_roots[pom_path] = None
+                return None
             try:
                 text = pom_path.read_text(encoding="utf-8", errors="replace")
                 parsed_roots[pom_path] = _parse_pom_xml_safe(text)

@@ -124,6 +124,15 @@ def _parse_cpm_root(
     return props, package_versions, global_refs
 
 
+def _is_within_root(candidate: Path, root_resolved: Path | None) -> bool:
+    if root_resolved is None:
+        return True
+    try:
+        return candidate.resolve(strict=False).is_relative_to(root_resolved)
+    except ValueError:
+        return False
+
+
 def _load_ancestor_build_props(
     base_dir: Path,
     scan_root: Path | None,
@@ -138,8 +147,8 @@ def _load_ancestor_build_props(
             break
         if root_resolved is not None and not directory.is_relative_to(root_resolved):
             break
-        build_props_file = directory / "Directory.Build.props"
-        if build_props_file.is_file():
+        build_props_file = (directory / "Directory.Build.props").resolve(strict=False)
+        if build_props_file.is_file() and _is_within_root(build_props_file, root_resolved):
             try:
                 text = build_props_file.read_text(encoding="utf-8", errors="replace")
                 build_root = _parse_xml_safe(text, "Directory.Build.props")
@@ -216,8 +225,8 @@ def _load_ancestor_cpm(
             break
         if root_resolved is not None and not directory.is_relative_to(root_resolved):
             break
-        props_file = directory / "Directory.Packages.props"
-        if props_file.is_file():
+        props_file = (directory / "Directory.Packages.props").resolve(strict=False)
+        if props_file.is_file() and _is_within_root(props_file, root_resolved):
             try:
                 text = props_file.read_text(encoding="utf-8", errors="replace")
                 cpm_root = _parse_xml_safe(text, "Directory.Packages.props")
@@ -230,8 +239,8 @@ def _load_ancestor_cpm(
                 for key, val in c_versions.items():
                     central_versions.setdefault(key, val)
                 global_refs.extend(c_globals)
-        build_props_file = directory / "Directory.Build.props"
-        if build_props_file.is_file():
+        build_props_file = (directory / "Directory.Build.props").resolve(strict=False)
+        if build_props_file.is_file() and _is_within_root(build_props_file, root_resolved):
             try:
                 text = build_props_file.read_text(encoding="utf-8", errors="replace")
                 build_root = _parse_xml_safe(text, "Directory.Build.props")

@@ -2085,3 +2085,112 @@ def test_pom_xml_same_pom_duplicate_scopes_promote_non_dev(tmp_path: Path) -> No
         ("Maven", "com.google.guava:guava", "33.1.0-jre", False),
         ("Maven", "org.junit.jupiter:junit-jupiter", "5.10.2", True),
     }
+
+
+def test_secondary_manifest_symlinks_escaping_scan_root_are_skipped(tmp_path: Path) -> None:
+    """Symlinked secondary manifests escaping scan_root must not be read across Maven/.NET/Rust."""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "pom.xml").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>secret-bom</artifactId>
+  <version>1.0.0</version>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>com.fasterxml.jackson.core</groupId>
+        <artifactId>jackson-databind</artifactId>
+        <version>2.17.1</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+""",
+        encoding="utf-8",
+    )
+    (outside / "Directory.Packages.props").write_text(
+        '<Project><ItemGroup><PackageVersion Include="LeakedCpm" Version="1.0.0" /></ItemGroup></Project>\n',
+        encoding="utf-8",
+    )
+    (outside / "Directory.Build.props").write_text(
+        "<Project><PropertyGroup><LeakedVer>9.9.9</LeakedVer></PropertyGroup></Project>\n",
+        encoding="utf-8",
+    )
+    (outside / "Cargo.toml").write_text(
+        '[workspace.dependencies]\nanyhow = "1.0.81"\n',
+        encoding="utf-8",
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "bom").mkdir(parents=True)
+    (repo / "src" / "App").mkdir(parents=True)
+    (repo / "standalone_cpm").mkdir(parents=True)
+    (repo / "crates" / "app").mkdir(parents=True)
+
+    try:
+        (repo / "bom" / "pom.xml").symlink_to(outside / "pom.xml")
+        (repo / "Directory.Packages.props").symlink_to(outside / "Directory.Packages.props")
+        (repo / "Directory.Build.props").symlink_to(outside / "Directory.Build.props")
+        (repo / "Cargo.toml").symlink_to(outside / "Cargo.toml")
+    except OSError:
+        pytest.skip("Symlinks not supported in this test environment")
+
+    # 1. Maven index_repo_poms skips symlinked pom.xml escaping scan_root
+    assert index_repo_poms(repo) == {}
+
+    # 2. .csproj skips symlinked Directory.Packages.props and Directory.Build.props escaping scan_root
+    csproj = repo / "src" / "App" / "App.csproj"
+    csproj.write_text(
+        """<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="LeakedCpm" />
+    <PackageReference Include="LeakedBuildProp" Version="$(LeakedVer)" />
+    <PackageReference Include="LocalPkg" Version="2.0.0" />
+  </ItemGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+    assert {
+        (p.ecosystem, p.name, p.version, p.is_dev)
+        for p in extract_packages(csproj, scan_root=repo)
+    } == {("NuGet", "LocalPkg", "2.0.0", False)}
+
+    # 3. Standalone Directory.Packages.props skips symlinked Directory.Build.props escaping scan_root
+    standalone_cpm = repo / "standalone_cpm" / "Directory.Packages.props"
+    standalone_cpm.write_text(
+        """<Project>
+  <ItemGroup>
+    <PackageVersion Include="LeakedBuildProp" Version="$(LeakedVer)" />
+    <PackageVersion Include="PinnedPkg" Version="3.0.0" />
+  </ItemGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+    assert {
+        (p.ecosystem, p.name, p.version, p.is_dev)
+        for p in extract_packages(standalone_cpm, scan_root=repo)
+    } == {("NuGet", "PinnedPkg", "3.0.0", False)}
+
+    # 4. Rust Cargo.toml skips symlinked ancestor workspace Cargo.toml escaping scan_root
+    member_cargo = repo / "crates" / "app" / "Cargo.toml"
+    member_cargo.write_text(
+        """[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = "1.0.197"
+""",
+        encoding="utf-8",
+    )
+    assert {
+        (p.ecosystem, p.name, p.version, p.is_dev)
+        for p in extract_packages(member_cargo, scan_root=repo)
+    } == {("crates.io", "serde", "1.0.197", False)}

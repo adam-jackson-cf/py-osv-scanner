@@ -57,8 +57,10 @@ def _load_ancestor_workspace_deps(
             break
         if root_resolved is not None and not directory.is_relative_to(root_resolved):
             break
-        candidate = directory / "Cargo.toml"
-        if candidate.is_file():
+        candidate = (directory / "Cargo.toml").resolve(strict=False)
+        if candidate.is_file() and (
+            root_resolved is None or candidate.is_relative_to(root_resolved)
+        ):
             try:
                 ws_data = tomllib.loads(candidate.read_text(encoding="utf-8", errors="replace"))
             except (OSError, tomllib.TOMLDecodeError, ValueError):

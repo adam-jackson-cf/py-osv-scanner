@@ -52,7 +52,7 @@ from py_osv_scanner.scanner import (
     scan_lockfiles,
 )
 
-__version__ = "0.2.2"
+__version__ = "0.2.3"
 
 __all__ = [
     "CSPROJ_PATTERN",
