@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
+import tomllib
 import warnings
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -12,6 +15,7 @@ from py_osv_scanner.grouping import build_advisory_groups
 from py_osv_scanner.models import ExtractedPackage, PackageResult, ScanResult, SourceResult
 from py_osv_scanner.parsers import (
     GO_MANIFEST_NAME,
+    UnsupportedLockfileError,
     extract_packages,
     is_supported_lockfile,
     parse_lockfile_spec,
@@ -119,13 +123,27 @@ def scan_lockfiles(
         display_path = _format_source_path(file_path, root)
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            pkgs = extract_packages(
-                file_path,
-                parser_format=fmt,
-                source_path=display_path,
-                scan_root=root,
-                _repo_poms=repo_poms,
-            )
+            try:
+                pkgs = extract_packages(
+                    file_path,
+                    parser_format=fmt,
+                    source_path=display_path,
+                    scan_root=root,
+                    _repo_poms=repo_poms,
+                )
+            except UnsupportedLockfileError:
+                raise
+            except (
+                ET.ParseError,
+                tomllib.TOMLDecodeError,
+                json.JSONDecodeError,
+                ValueError,
+                UnicodeDecodeError,
+            ) as exc:
+                collected_warnings.append(
+                    f"Skipping malformed manifest/lockfile '{display_path}': {exc}"
+                )
+                continue
         for item_warn in caught:
             collected_warnings.append(str(item_warn.message))
         extracted_by_source.append((display_path, pkgs))
@@ -208,26 +226,30 @@ def discover_lockfiles(
             # Prefer go.mod over go.sum when both exist in the same directory
             if fname == "go.sum" and GO_MANIFEST_NAME in file_set:
                 continue
-            # Prefer lockfiles over unpinned manifests in the same directory
-            if fname == "Cargo.toml" and "Cargo.lock" in file_set:
-                continue
-            if fname == "pyproject.toml" and (_PYTHON_LOCKFILE_NAMES & file_set):
-                continue
             discovered.append(candidate)
 
-    # When .csproj files exist under a Directory.Packages.props directory,
-    # those .csproj files already resolve their CPM versions against it.
+    # Suppress Cargo.toml / pyproject.toml covered by same-directory or ancestor workspace lockfiles,
+    # and suppress Directory.Packages.props when .csproj files exist under it.
+    cargo_lock_dirs = [p.parent for p in discovered if p.name == "Cargo.lock"]
+    python_lock_dirs = [p.parent for p in discovered if p.name in _PYTHON_LOCKFILE_NAMES]
     csproj_paths = [p for p in discovered if p.suffix.lower() == ".csproj"]
-    if csproj_paths:
-        filtered: list[Path] = []
-        for path in discovered:
-            if path.name == "Directory.Packages.props" and any(
-                cp.is_relative_to(path.parent) for cp in csproj_paths
-            ):
-                continue
-            filtered.append(path)
-        return filtered
-    return discovered
+
+    filtered: list[Path] = []
+    for path in discovered:
+        if path.name == "Cargo.toml" and any(
+            path.parent.is_relative_to(lock_dir) for lock_dir in cargo_lock_dirs
+        ):
+            continue
+        if path.name == "pyproject.toml" and any(
+            path.parent.is_relative_to(lock_dir) for lock_dir in python_lock_dirs
+        ):
+            continue
+        if path.name == "Directory.Packages.props" and any(
+            cp.is_relative_to(path.parent) for cp in csproj_paths
+        ):
+            continue
+        filtered.append(path)
+    return filtered
 
 
 def scan_directory(

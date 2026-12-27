@@ -8,6 +8,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 from py_osv_scanner.models import ExtractedPackage
+from py_osv_scanner.versions import normalize_pinned_version
 
 _MSBUILD_PROP_RE = re.compile(r"\$\(([^)]+)\)")
 _FORBIDDEN_XML_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
@@ -114,23 +115,63 @@ def _parse_cpm_root(
         if not name:
             continue
         raw_ver = _extract_version_from_elem(elem)
-        resolved_ver = _interpolate_msbuild(raw_ver, props) if raw_ver else ""
+        if not raw_ver:
+            continue
         if tag == "PackageVersion":
-            if resolved_ver:
-                package_versions[name.lower()] = resolved_ver
+            package_versions[name.lower()] = raw_ver
         else:
-            if resolved_ver:
-                global_refs.append((name, resolved_ver))
+            global_refs.append((name, raw_ver))
     return props, package_versions, global_refs
+
+
+def _load_ancestor_build_props(
+    base_dir: Path,
+    scan_root: Path | None,
+) -> dict[str, str]:
+    """Walk ancestor directories from ``base_dir`` up to ``scan_root`` for Directory.Build.props."""
+    props: dict[str, str] = {}
+    root_resolved = scan_root.resolve(strict=False) if scan_root is not None else None
+    start = base_dir.resolve(strict=False)
+
+    for depth, directory in enumerate((start, *start.parents)):
+        if depth > _MAX_ANCESTOR_DEPTH:
+            break
+        if root_resolved is not None and not directory.is_relative_to(root_resolved):
+            break
+        build_props_file = directory / "Directory.Build.props"
+        if build_props_file.is_file():
+            try:
+                text = build_props_file.read_text(encoding="utf-8", errors="replace")
+                build_root = _parse_xml_safe(text, "Directory.Build.props")
+            except (OSError, ET.ParseError, ValueError):
+                build_root = None
+            if build_root is not None:
+                for key, val in _collect_msbuild_props(build_root).items():
+                    props.setdefault(key, val)
+        if root_resolved is not None and directory == root_resolved:
+            break
+    return props
 
 
 def parse_directory_packages_props(
     content: str,
     source_path: str = "",
+    *,
+    base_dir: Path | None = None,
+    scan_root: Path | None = None,
 ) -> list[ExtractedPackage]:
     """Parse NuGet Central Package Management Directory.Packages.props."""
     root = _parse_xml_safe(content, "Directory.Packages.props")
-    props = _collect_msbuild_props(root)
+    if base_dir is None and source_path:
+        candidate = Path(source_path)
+        if candidate.is_file():
+            base_dir = candidate.parent
+
+    props: dict[str, str] = {}
+    if base_dir is not None:
+        props.update(_load_ancestor_build_props(base_dir, scan_root))
+    props.update(_collect_msbuild_props(root))
+
     seen: set[tuple[str, str, str]] = set()
     packages: list[ExtractedPackage] = []
     for elem in root.iter():
@@ -143,6 +184,9 @@ def parse_directory_packages_props(
         raw_ver = _extract_version_from_elem(elem)
         ver = _interpolate_msbuild(raw_ver, props) if raw_ver else ""
         if not ver or "$(" in ver:
+            continue
+        ver = normalize_pinned_version(ver)
+        if not ver:
             continue
         pkg = ExtractedPackage(
             ecosystem="NuGet",
@@ -160,7 +204,7 @@ def _load_ancestor_cpm(
     base_dir: Path,
     scan_root: Path | None,
 ) -> tuple[dict[str, str], dict[str, str], list[tuple[str, str]]]:
-    """Walk ancestor directories from ``base_dir`` up to ``scan_root`` for Directory.Packages.props."""
+    """Walk ancestor directories from ``base_dir`` up to ``scan_root`` for CPM and Build props."""
     props: dict[str, str] = {}
     central_versions: dict[str, str] = {}
     global_refs: list[tuple[str, str]] = []
@@ -186,6 +230,16 @@ def _load_ancestor_cpm(
                 for key, val in c_versions.items():
                     central_versions.setdefault(key, val)
                 global_refs.extend(c_globals)
+        build_props_file = directory / "Directory.Build.props"
+        if build_props_file.is_file():
+            try:
+                text = build_props_file.read_text(encoding="utf-8", errors="replace")
+                build_root = _parse_xml_safe(text, "Directory.Build.props")
+            except (OSError, ET.ParseError, ValueError):
+                build_root = None
+            if build_root is not None:
+                for key, val in _collect_msbuild_props(build_root).items():
+                    props.setdefault(key, val)
         if root_resolved is not None and directory == root_resolved:
             break
     return props, central_versions, global_refs
@@ -231,6 +285,9 @@ def parse_csproj(
             ver = _interpolate_msbuild(central, props) if central else ""
         if not ver or "$(" in ver:
             continue
+        ver = normalize_pinned_version(ver)
+        if not ver:
+            continue
         pkg = ExtractedPackage(
             ecosystem="NuGet",
             name=name,
@@ -244,6 +301,9 @@ def parse_csproj(
     for g_name, g_raw_ver in global_refs:
         ver = _interpolate_msbuild(g_raw_ver, props)
         if not ver or "$(" in ver:
+            continue
+        ver = normalize_pinned_version(ver)
+        if not ver:
             continue
         pkg = ExtractedPackage(
             ecosystem="NuGet",

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from functools import cmp_to_key
 from typing import Any
 
 _PEP440_RE = re.compile(
@@ -43,6 +44,25 @@ _MAVEN_QUALIFIER_RANK = {
     "release": 0,
     "sp": 1,
 }
+
+
+_UNPINNED_VERSION_CHARS = frozenset("[](),*<>")
+
+
+def normalize_pinned_version(raw: str) -> str:
+    """Unwrap exact single-version brackets (``[13.0.3]`` -> ``13.0.3``) and reject ranges/wildcards."""
+    ver = raw.strip()
+    if not ver:
+        return ""
+    if ver.startswith("[") and ver.endswith("]") and "," not in ver:
+        ver = ver[1:-1].strip()
+    if not ver:
+        return ""
+    if any(ch in _UNPINNED_VERSION_CHARS for ch in ver):
+        return ""
+    if ver == "+" or ver.endswith("+") or ".+" in ver:
+        return ""
+    return ver
 
 
 def _strip_leading_v(ver: str) -> str:
@@ -209,12 +229,29 @@ def compare_versions(a: str, b: str, ecosystem: str) -> int:
     return _compare_semver(a, b)
 
 
+_OSV_EVENT_ORDER = {
+    "introduced": 0,
+    "fixed": 1,
+    "limit": 1,
+    "last_affected": 2,
+}
+
+
 def is_version_in_range(
     version: str,
     version_range: dict[str, Any],
     ecosystem: str,
 ) -> bool:
     """Evaluate a single OSV ``ranges[]`` entry against ``version``."""
+    ver = version.strip()
+    if (
+        not ver
+        or any(ch in _UNPINNED_VERSION_CHARS for ch in ver)
+        or ver == "+"
+        or ver.endswith("+")
+        or ".+" in ver
+    ):
+        return False
     range_type = str(version_range.get("type") or "").upper()
     if range_type not in ("ECOSYSTEM", "SEMVER"):
         return False
@@ -223,26 +260,60 @@ def is_version_in_range(
         return False
 
     eco = "SemVer" if range_type == "SEMVER" else ecosystem
-    in_affected = False
+    parsed_events: list[tuple[str, str]] = []
     for event in events:
         if not isinstance(event, dict):
             continue
-        if "introduced" in event:
-            intro = str(event["introduced"])
-            if intro == "0" or compare_versions(version, intro, eco) >= 0:
+        for kind in ("introduced", "fixed", "last_affected", "limit"):
+            if kind in event:
+                parsed_events.append((kind, str(event[kind])))
+                break
+
+    if not parsed_events:
+        return False
+
+    def _event_sentinel_rank(kind: str, ver: str) -> int:
+        if kind == "introduced" and ver == "0":
+            return -1
+        if kind == "limit" and ver == "*":
+            return 1
+        return 0
+
+    def _compare_events(a: tuple[str, str], b: tuple[str, str]) -> int:
+        kind_a, ver_a = a
+        kind_b, ver_b = b
+        rank_a = _event_sentinel_rank(kind_a, ver_a)
+        rank_b = _event_sentinel_rank(kind_b, ver_b)
+        if rank_a != rank_b:
+            return -1 if rank_a < rank_b else 1
+        if rank_a == 0:
+            cmp_ver = compare_versions(ver_a, ver_b, eco)
+            if cmp_ver != 0:
+                return cmp_ver
+        order_a = _OSV_EVENT_ORDER[kind_a]
+        order_b = _OSV_EVENT_ORDER[kind_b]
+        return (order_a > order_b) - (order_a < order_b)
+
+    parsed_events.sort(key=cmp_to_key(_compare_events))
+
+    in_affected = False
+    for kind, event_ver in parsed_events:
+        if kind == "introduced":
+            if event_ver == "0" or compare_versions(version, event_ver, eco) >= 0:
                 in_affected = True
-        elif "fixed" in event:
-            fixed = str(event["fixed"])
-            if in_affected and compare_versions(version, fixed, eco) >= 0:
+        elif kind == "fixed":
+            if in_affected and compare_versions(version, event_ver, eco) >= 0:
                 in_affected = False
-        elif "last_affected" in event:
-            last_aff = str(event["last_affected"])
-            if in_affected and compare_versions(version, last_aff, eco) > 0:
+        elif kind == "last_affected":
+            if in_affected and compare_versions(version, event_ver, eco) > 0:
                 in_affected = False
-        elif "limit" in event:
-            limit = str(event["limit"])
-            if limit != "*" and in_affected and compare_versions(version, limit, eco) >= 0:
-                in_affected = False
+        elif (
+            kind == "limit"
+            and event_ver != "*"
+            and in_affected
+            and compare_versions(version, event_ver, eco) >= 0
+        ):
+            in_affected = False
     return in_affected
 
 

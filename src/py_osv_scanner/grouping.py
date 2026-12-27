@@ -67,8 +67,16 @@ def _package_name_matches(
         return True
     if affected_name == package_name:
         return True
-    if ecosystem == "PyPI":
+    eco_low = (ecosystem or "").strip().lower()
+    if eco_low == "pypi":
         return normalize_pypi_name(affected_name) == normalize_pypi_name(package_name)
+    if eco_low == "nuget":
+        return affected_name.strip().lower() == package_name.strip().lower()
+    if eco_low == "crates.io":
+        return (
+            affected_name.strip().lower().replace("_", "-")
+            == package_name.strip().lower().replace("_", "-")
+        )
     return False
 
 

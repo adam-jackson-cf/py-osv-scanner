@@ -657,6 +657,74 @@ class OsvClient:
         self._write_cache(vuln_id, record)
         return record
 
+    _MAX_BATCH_PAGES = 100
+
+    def _query_batch_with_pagination(
+        self, queries: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Execute POST /v1/querybatch and follow next_page_token until exhausted."""
+        response = self._request_json("POST", "/v1/querybatch", {"queries": queries})
+        raw_results = response.get("results")
+        if not isinstance(raw_results, list) or len(raw_results) != len(queries):
+            raise OsvClientError(
+                f"OSV querybatch returned {len(raw_results) if isinstance(raw_results, list) else 'invalid'} "
+                f"results for {len(queries)} queries"
+            )
+
+        merged_vulns: list[list[dict[str, Any]]] = [[] for _ in queries]
+        seen_ids: list[set[str]] = [set() for _ in queries]
+        seen_tokens: list[set[str]] = [set() for _ in queries]
+
+        def ingest(indices: list[int], entries: list[Any]) -> dict[int, str]:
+            next_tokens: dict[int, str] = {}
+            for orig_idx, entry in zip(indices, entries, strict=True):
+                if not isinstance(entry, dict):
+                    continue
+                vulns = entry.get("vulns")
+                if isinstance(vulns, list):
+                    for item in vulns:
+                        if not isinstance(item, dict) or not item.get("id"):
+                            continue
+                        vid = str(item["id"])
+                        if vid not in seen_ids[orig_idx]:
+                            seen_ids[orig_idx].add(vid)
+                            merged_vulns[orig_idx].append(item)
+                raw_token = entry.get("next_page_token")
+                if isinstance(raw_token, str) and raw_token:
+                    if raw_token in seen_tokens[orig_idx]:
+                        raise OsvClientError(
+                            f"OSV querybatch pagination loop detected for query index {orig_idx}"
+                        )
+                    seen_tokens[orig_idx].add(raw_token)
+                    next_tokens[orig_idx] = raw_token
+            return next_tokens
+
+        pending_tokens = ingest(list(range(len(queries))), raw_results)
+        pages = 1
+        while pending_tokens:
+            if pages >= self._MAX_BATCH_PAGES:
+                raise OsvClientError(
+                    f"OSV querybatch exceeded maximum pagination depth ({self._MAX_BATCH_PAGES})"
+                )
+            pages += 1
+            page_indices = sorted(pending_tokens)
+            page_queries = [
+                {**queries[idx], "page_token": pending_tokens[idx]}
+                for idx in page_indices
+            ]
+            page_response = self._request_json(
+                "POST", "/v1/querybatch", {"queries": page_queries}
+            )
+            page_results = page_response.get("results")
+            if not isinstance(page_results, list) or len(page_results) != len(page_queries):
+                raise OsvClientError(
+                    f"OSV querybatch returned {len(page_results) if isinstance(page_results, list) else 'invalid'} "
+                    f"results for {len(page_queries)} paginated queries"
+                )
+            pending_tokens = ingest(page_indices, page_results)
+
+        return [{"vulns": vulns} if vulns else {} for vulns in merged_vulns]
+
     def query_packages(
         self,
         packages: Sequence[ExtractedPackage],
@@ -706,13 +774,7 @@ class OsvClient:
             ):
                 results = cached_batch["results"]
             else:
-                response = self._request_json("POST", "/v1/querybatch", {"queries": queries})
-                results = response.get("results")
-                if not isinstance(results, list) or len(results) != len(chunk):
-                    raise OsvClientError(
-                        f"OSV querybatch returned {len(results) if isinstance(results, list) else 'invalid'} "
-                        f"results for {len(chunk)} queries"
-                    )
+                results = self._query_batch_with_pagination(queries)
                 if batch_cache_path is not None:
                     _write_json_atomic(batch_cache_path, {"results": results})
             for pkg, res_entry in zip(chunk, results, strict=True):
@@ -755,6 +817,8 @@ def _canonical_index_key(ecosystem: str, package_name: str) -> tuple[str, str]:
     eco_low = ecosystem.strip().lower()
     if eco_low == "pypi":
         return (eco_low, normalize_pypi_name(package_name))
+    if eco_low == "crates.io":
+        return (eco_low, package_name.strip().lower().replace("_", "-"))
     return (eco_low, package_name.strip().lower())
 
 

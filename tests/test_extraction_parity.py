@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from py_osv_scanner.parsers import extract_packages
+from py_osv_scanner.parsers.java import index_repo_poms
 from py_osv_scanner.scanner import discover_lockfiles
 from tests.oracle import oracle_extract_records, oracle_extract_tuples
 
@@ -542,6 +543,22 @@ DEPENDENCIES
 ]
 
 
+_ORACLE_FALSE_POSITIVE_EXCLUSIONS: dict[str, set[tuple[str, str, str, bool]]] = {
+    # py-osv-scanner intentionally excludes local editable/workspace non-registry entries
+    # that osv-scanner 2.7.0 (osv-scalibr 0.5.3) erroneously emits as registry packages.
+    "uv_lock": {
+        ("PyPI", "dynamic-editable-dep", "", False),
+        ("PyPI", "my-local-app", "0.1.0", False),
+    },
+    "package_lock_v3": {
+        ("npm", "local-ws", "0.1.0", False),
+    },
+    "bun_lock_jsonc": {
+        ("npm", "local-ws", "workspace:packages/ws", False),
+    },
+}
+
+
 @pytest.mark.oracle
 @pytest.mark.parametrize(
     ("case_name", "files", "mode", "spec_template"),
@@ -556,7 +573,7 @@ def test_tier1_extraction_parity_against_osv_scanner(
     mode: str,
     spec_template: str | None,
 ) -> None:
-    _ = (require_oracle, case_name)
+    _ = require_oracle
     primary_file: Path | None = None
     for rel, content in files.items():
         path = tmp_path / rel
@@ -566,9 +583,19 @@ def test_tier1_extraction_parity_against_osv_scanner(
             primary_file = path
     assert primary_file is not None
 
+    config_path: Path | None = None
+    if case_name == "go_mod_with_replaces":
+        config_path = tmp_path / "osv-scanner.toml"
+        config_path.write_text("ScanGoModVersion = true\n", encoding="utf-8")
+
     spec = spec_template.format(file=str(primary_file)) if spec_template else None
     oracle_target = tmp_path if mode == "dir" else primary_file
-    expected = oracle_extract_records(oracle_target, mode=mode, lockfile_spec=spec)
+    expected = oracle_extract_records(
+        oracle_target,
+        mode=mode,
+        lockfile_spec=spec,
+        config_path=config_path,
+    )
 
     py_osv_scanner_input: str | Path = spec if spec else primary_file
     actual = {
@@ -576,10 +603,18 @@ def test_tier1_extraction_parity_against_osv_scanner(
         for pkg in extract_packages(py_osv_scanner_input)
     }
 
-    missing = expected - actual
-    spurious = actual - expected
-    assert not missing and not spurious, (
-        f"Parity mismatch for {case_name}:\n  missing={sorted(missing)}\n  spurious={sorted(spurious)}"
+    known_fp = _ORACLE_FALSE_POSITIVE_EXCLUSIONS.get(case_name, set())
+    if known_fp:
+        assert known_fp <= expected, f"Expected oracle false positives not seen for {case_name}"
+        assert not (known_fp & actual), (
+            f"Local/non-registry entries leaked into actual for {case_name}: {sorted(known_fp & actual)}"
+        )
+        expected = expected - known_fp
+
+    assert actual == expected, (
+        f"Parity mismatch for {case_name}:\n"
+        f"  missing={sorted(expected - actual)}\n"
+        f"  spurious={sorted(actual - expected)}"
     )
 
 
@@ -1128,20 +1163,20 @@ source = { registry = "https://pypi.org/simple" }
     pkgs = extract_packages(uv_lock)
     by_name = {p.name: p.is_dev for p in pkgs}
     assert by_name == {
-        "my-app": False,
         "requests": False,
         "urllib3": False,  # shared by prod + dev -> runtime wins
         "pytest": True,
         "pluggy": True,  # transitive dev-only
     }
 
-    # Also verify this repository's own uv.lock marks dev tools (pytest/mypy/ruff) as is_dev=True
+    # Also verify this repository's own uv.lock marks dev tools as is_dev=True
+    # and skips the local editable workspace package py-osv-scanner
     repo_uv_lock = Path(__file__).resolve().parent.parent / "uv.lock"
     if repo_uv_lock.is_file():
         repo_by_name = {p.name: p.is_dev for p in extract_packages(repo_uv_lock)}
         assert repo_by_name.get("pytest") is True
         assert repo_by_name.get("mypy") is True
-        assert repo_by_name.get("py-osv-scanner") is False
+        assert "py-osv-scanner" not in repo_by_name
 
 
 @pytest.mark.oracle
@@ -1155,11 +1190,11 @@ def test_real_world_enaible_uv_lock_parity(require_oracle: str) -> None:
     actual = {pkg.identity for pkg in extract_packages(real_uv_lock)}
 
     assert expected, "Expected non-empty package set from real uv.lock"
-    missing = expected - actual
-    spurious = actual - expected
-    assert not missing and not spurious, (
-        f"Real uv.lock parity mismatch:\n  missing={sorted(missing)}\n  spurious={sorted(spurious)}"
-    )
+    # Local editable root package is intentionally excluded from PyPI registry extraction
+    local_editable = {rec for rec in expected if rec[0] == "PyPI" and rec[1] == "enaible"}
+    assert local_editable, "Expected local editable package 'enaible' in oracle output"
+    assert not (local_editable & actual)
+    assert actual == expected - local_editable
 
 
 def test_bun_lockb_emits_warning_and_skips_cleanly(tmp_path: Path) -> None:
@@ -1170,3 +1205,829 @@ def test_bun_lockb_emits_warning_and_skips_cleanly(tmp_path: Path) -> None:
         pkgs = extract_packages(lockb)
     assert pkgs == []
     assert any("bun.lockb" in str(w.message) for w in caught)
+
+
+@pytest.mark.oracle
+@pytest.mark.parametrize(
+    ("case_name", "go_mod_content", "expected_stdlib_version"),
+    [
+        (
+            "toolchain_overrides_go_directive",
+            "module example.com/svc\n\ngo 1.22.5\ntoolchain go1.22.6\n\nrequire github.com/gin-gonic/gin v1.9.1\n",
+            "1.22.6",
+        ),
+        (
+            "go_directive_only",
+            "module example.com/svc\n\ngo 1.21.4\n\nrequire github.com/gin-gonic/gin v1.9.1\n",
+            "1.21.4",
+        ),
+    ],
+)
+def test_go_mod_stdlib_oracle_parity(
+    tmp_path: Path,
+    require_oracle: str,
+    case_name: str,
+    go_mod_content: str,
+    expected_stdlib_version: str,
+) -> None:
+    _ = (require_oracle, case_name)
+    go_mod = tmp_path / "go.mod"
+    go_mod.write_text(go_mod_content, encoding="utf-8")
+    cfg = tmp_path / "osv-scanner.toml"
+    cfg.write_text("ScanGoModVersion = true\n", encoding="utf-8")
+
+    expected = oracle_extract_records(tmp_path, mode="dir", config_path=cfg)
+    actual = {
+        (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+        for pkg in extract_packages(go_mod)
+    }
+    assert actual == expected
+    assert actual == {
+        ("Go", "github.com/gin-gonic/gin", "1.9.1", False),
+        ("Go", "stdlib", expected_stdlib_version, False),
+    }
+
+
+def test_go_mod_stdlib_edge_cases(tmp_path: Path) -> None:
+    for rel, content, expected_records in [
+        (
+            "default_tc/go.mod",
+            "module example.com/a\n\ngo 1.22.5\ntoolchain default\n",
+            {("Go", "stdlib", "1.22.5", False)},
+        ),
+        (
+            "local_tc/go.mod",
+            "module example.com/b\n\ngo 1.22.5\ntoolchain local\n",
+            {("Go", "stdlib", "1.22.5", False)},
+        ),
+        (
+            "two_part/go.mod",
+            "module example.com/c\n\ngo 1.22 // min version\n",
+            {("Go", "stdlib", "1.22", False)},
+        ),
+        (
+            "no_go_ver/go.mod",
+            "module example.com/d\n\nrequire golang.org/x/net v0.20.0\n",
+            {("Go", "golang.org/x/net", "0.20.0", False)},
+        ),
+    ]:
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        actual = {
+            (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+            for pkg in extract_packages(path)
+        }
+        assert actual == expected_records
+
+
+@pytest.mark.oracle
+def test_package_lock_is_dev_shadowing_oracle_parity(
+    tmp_path: Path,
+    require_oracle: str,
+) -> None:
+    _ = require_oracle
+    lockfile = tmp_path / "package-lock.json"
+    lockfile.write_text(
+        json.dumps(
+            {
+                "name": "app",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "app", "version": "1.0.0"},
+                    # Scoped dev entry sorts BEFORE top-level production node_modules/semver
+                    "node_modules/@eslint/eslintrc/node_modules/semver": {
+                        "version": "7.5.4",
+                        "dev": True,
+                    },
+                    "node_modules/@types/node": {
+                        "version": "20.11.0",
+                        "dev": True,
+                    },
+                    "node_modules/semver": {
+                        "version": "7.5.4",
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    expected = oracle_extract_records(lockfile, mode="lockfile")
+    actual = {
+        (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+        for pkg in extract_packages(lockfile)
+    }
+    assert actual == expected
+    assert actual == {
+        ("npm", "semver", "7.5.4", False),
+        ("npm", "@types/node", "20.11.0", True),
+    }
+
+
+def test_package_lock_skips_local_workspaces_keeps_nested_deps(tmp_path: Path) -> None:
+    lockfile = tmp_path / "package-lock.json"
+    lockfile.write_text(
+        json.dumps(
+            {
+                "name": "monorepo",
+                "version": "1.0.0",
+                "lockfileVersion": 3,
+                "packages": {
+                    "": {"name": "monorepo", "version": "1.0.0"},
+                    "node_modules/local-ws": {"resolved": "packages/local-ws", "link": True},
+                    "packages/local-ws": {"name": "@mono/local-ws", "version": "0.1.0"},
+                    "packages/local-ws/node_modules/chalk": {"version": "5.3.0"},
+                    "node_modules/lodash": {"version": "4.17.21"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    actual = {
+        (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+        for pkg in extract_packages(lockfile)
+    }
+    assert actual == {
+        ("npm", "chalk", "5.3.0", False),
+        ("npm", "lodash", "4.17.21", False),
+    }
+
+
+def test_bun_lock_skips_non_registry_protocols(tmp_path: Path) -> None:
+    lockfile = tmp_path / "bun.lock"
+    lockfile.write_text(
+        """{
+  "lockfileVersion": 1,
+  "workspaces": { "": { "name": "demo" } },
+  "packages": {
+    "lodash": ["lodash@4.17.21", "", {}, "sha512-abc"],
+    "@scope/pkg": ["@scope/pkg@1.2.3", "", {}, "sha512-def"],
+    "web": ["web@workspace:apps/web"],
+    "local-file": ["local-file@file:../local"],
+    "local-link": ["local-link@link:../linked"],
+    "git-dep": ["git-dep@git+https://github.com/org/repo.git#abc123"],
+  },
+}
+""",
+        encoding="utf-8",
+    )
+    actual = {
+        (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+        for pkg in extract_packages(lockfile)
+    }
+    assert actual == {
+        ("npm", "lodash", "4.17.21", False),
+        ("npm", "@scope/pkg", "1.2.3", False),
+    }
+
+
+@pytest.mark.oracle
+def test_pnpm_v9_importers_and_snapshots_is_dev_parity(
+    tmp_path: Path,
+    require_oracle: str,
+) -> None:
+    _ = require_oracle
+    lockfile = tmp_path / "pnpm-lock.yaml"
+    lockfile.write_text(
+        """lockfileVersion: '9.0'
+
+importers:
+  .:
+    dependencies:
+      lodash:
+        specifier: ^4.17.21
+        version: 4.17.21
+      my-alias:
+        specifier: npm:real-pkg@^2.0.0
+        version: real-pkg@2.0.0
+      local-app:
+        specifier: workspace:*
+        version: link:packages/app
+    devDependencies:
+      vitest:
+        specifier: ^1.6.0
+        version: 1.6.0(@types/node@20.11.0)
+  packages/app:
+    dependencies:
+      express:
+        specifier: ^4.18.2
+        version: 4.18.2
+    devDependencies:
+      eslint:
+        specifier: ^9.0.0
+        version: 9.0.0
+
+packages:
+  lodash@4.17.21:
+    resolution: {integrity: sha512-aaa}
+  real-pkg@2.0.0:
+    resolution: {integrity: sha512-bbb}
+  express@4.18.2:
+    resolution: {integrity: sha512-ccc}
+  shared-dep@1.0.0:
+    resolution: {integrity: sha512-ddd}
+  vitest@1.6.0:
+    resolution: {integrity: sha512-eee}
+  tinypool@0.8.2:
+    resolution: {integrity: sha512-fff}
+  eslint@9.0.0:
+    resolution: {integrity: sha512-ggg}
+
+snapshots:
+  lodash@4.17.21:
+    dependencies:
+      shared-dep: 1.0.0
+  real-pkg@2.0.0: {}
+  express@4.18.2: {}
+  shared-dep@1.0.0: {}
+  vitest@1.6.0(@types/node@20.11.0):
+    dependencies:
+      tinypool: 0.8.2
+      shared-dep: 1.0.0
+  tinypool@0.8.2: {}
+  eslint@9.0.0: {}
+""",
+        encoding="utf-8",
+    )
+    pkgs = extract_packages(lockfile)
+    actual_4 = {(pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev) for pkg in pkgs}
+    assert actual_4 == {
+        ("npm", "lodash", "4.17.21", False),
+        ("npm", "real-pkg", "2.0.0", False),
+        ("npm", "express", "4.18.2", False),
+        ("npm", "shared-dep", "1.0.0", False),  # shared prod + dev -> prod wins
+        ("npm", "vitest", "1.6.0", True),  # direct dev dep with peer suffix
+        ("npm", "tinypool", "0.8.2", True),  # transitive dev-only dep via snapshots
+        ("npm", "eslint", "9.0.0", True),  # workspace member dev dep
+    }
+
+    # Verify strict 3-tuple package identity parity against osv-scanner 2.7.0
+    expected_3 = oracle_extract_tuples(lockfile, mode="lockfile")
+    actual_3 = {pkg.identity for pkg in pkgs}
+    assert actual_3 == expected_3
+
+
+@pytest.mark.oracle
+def test_maven_parent_dep_override_oracle_parity(
+    tmp_path: Path,
+    require_oracle: str,
+) -> None:
+    _ = require_oracle
+    (tmp_path / "pom.xml").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>parent</artifactId>
+  <version>1.0.0</version>
+  <packaging>pom</packaging>
+  <dependencies>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>1.7.36</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+      <version>32.0.0-jre</version>
+      <scope>test</scope>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.commons</groupId>
+      <artifactId>commons-lang3</artifactId>
+      <version>3.14.0</version>
+    </dependency>
+  </dependencies>
+</project>
+""",
+        encoding="utf-8",
+    )
+    child_dir = tmp_path / "child"
+    child_dir.mkdir()
+    child_pom = child_dir / "pom.xml"
+    child_pom.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>com.example</groupId>
+    <artifactId>parent</artifactId>
+    <version>1.0.0</version>
+    <relativePath>../pom.xml</relativePath>
+  </parent>
+  <artifactId>child</artifactId>
+  <dependencies>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>2.0.12</version>
+      <scope>compile</scope>
+    </dependency>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+      <version>32.0.0-jre</version>
+      <scope>compile</scope>
+    </dependency>
+  </dependencies>
+</project>
+""",
+        encoding="utf-8",
+    )
+
+    expected = oracle_extract_records(child_pom, mode="lockfile")
+    actual = {
+        (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+        for pkg in extract_packages(child_pom, scan_root=tmp_path)
+    }
+    assert actual == expected == {
+        ("Maven", "org.slf4j:slf4j-api", "2.0.12", False),
+        ("Maven", "com.google.guava:guava", "32.0.0-jre", False),
+        ("Maven", "org.apache.commons:commons-lang3", "3.14.0", False),
+    }
+
+
+def test_maven_child_bom_overrides_parent_dep_mgmt_and_parent_prop_bom_index(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "pom.xml").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>parent</artifactId>
+  <version>${revision}</version>
+  <packaging>pom</packaging>
+  <properties>
+    <revision>2.0.0</revision>
+  </properties>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>com.fasterxml.jackson.core</groupId>
+        <artifactId>jackson-databind</artifactId>
+        <version>2.14.0</version>
+      </dependency>
+      <dependency>
+        <groupId>org.apache.commons</groupId>
+        <artifactId>commons-lang3</artifactId>
+        <version>3.12.0</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+""",
+        encoding="utf-8",
+    )
+    bom_dir = tmp_path / "bom"
+    bom_dir.mkdir()
+    bom_pom = bom_dir / "pom.xml"
+    bom_pom.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>com.example</groupId>
+    <artifactId>parent</artifactId>
+    <version>${revision}</version>
+    <relativePath>../pom.xml</relativePath>
+  </parent>
+  <artifactId>my-bom</artifactId>
+  <packaging>pom</packaging>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>com.fasterxml.jackson.core</groupId>
+        <artifactId>jackson-databind</artifactId>
+        <version>2.17.1</version>
+      </dependency>
+      <dependency>
+        <groupId>org.slf4j</groupId>
+        <artifactId>slf4j-api</artifactId>
+        <version>2.0.12</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+""",
+        encoding="utf-8",
+    )
+    child_dir = tmp_path / "child"
+    child_dir.mkdir()
+    child_pom = child_dir / "pom.xml"
+    child_pom.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>com.example</groupId>
+    <artifactId>parent</artifactId>
+    <version>${revision}</version>
+    <relativePath>../pom.xml</relativePath>
+  </parent>
+  <artifactId>child</artifactId>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>com.example</groupId>
+        <artifactId>my-bom</artifactId>
+        <version>${revision}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+      <dependency>
+        <groupId>org.slf4j</groupId>
+        <artifactId>slf4j-api</artifactId>
+        <version>2.0.13</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.apache.commons</groupId>
+      <artifactId>commons-lang3</artifactId>
+    </dependency>
+  </dependencies>
+</project>
+""",
+        encoding="utf-8",
+    )
+
+    pom_index = index_repo_poms(tmp_path)
+    assert pom_index == {
+        "com.example:parent:2.0.0": (tmp_path / "pom.xml").resolve(),
+        "com.example:my-bom:2.0.0": bom_pom.resolve(),
+        "com.example:child:2.0.0": child_pom.resolve(),
+    }
+
+    actual = {
+        (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+        for pkg in extract_packages(child_pom, scan_root=tmp_path)
+    }
+    assert actual == {
+        ("Maven", "com.fasterxml.jackson.core:jackson-databind", "2.17.1", False),
+        ("Maven", "org.slf4j:slf4j-api", "2.0.13", False),
+        ("Maven", "org.apache.commons:commons-lang3", "3.12.0", False),
+    }
+
+
+def test_uv_lock_skips_editable_and_isolates_multimember_dev_optional_deps(
+    tmp_path: Path,
+) -> None:
+    uv_lock = tmp_path / "uv.lock"
+    uv_lock.write_text(
+        """version = 1
+requires-python = ">=3.12"
+
+[manifest]
+members = ["app", "lib"]
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { editable = "packages/app" }
+dependencies = [
+    { name = "lib" },
+    { name = "httpx" },
+]
+
+[[package]]
+name = "lib"
+version = "0.1.0"
+source = { editable = "packages/lib" }
+dependencies = [
+    { name = "pydantic" },
+]
+
+[package.optional-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[[package]]
+name = "httpx"
+version = "0.27.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "pydantic"
+version = "2.7.0"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "pytest"
+version = "8.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pluggy" },
+    { name = "pydantic" },
+]
+
+[[package]]
+name = "pluggy"
+version = "1.5.0"
+source = { registry = "https://pypi.org/simple" }
+""",
+        encoding="utf-8",
+    )
+
+    actual = {
+        (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+        for pkg in extract_packages(uv_lock)
+    }
+    assert actual == {
+        ("PyPI", "httpx", "0.27.0", False),
+        ("PyPI", "pydantic", "2.7.0", False),
+        ("PyPI", "pytest", "8.3.0", True),
+        ("PyPI", "pluggy", "1.5.0", True),
+    }
+
+
+@pytest.mark.oracle
+def test_discover_lockfiles_workspace_root_suppresses_nested_manifests(
+    tmp_path: Path,
+    require_oracle: str,
+) -> None:
+    _ = require_oracle
+    # Rust workspace: root Cargo.lock suppresses root Cargo.toml AND crates/*/Cargo.toml
+    rust_ws = tmp_path / "rust-ws"
+    (rust_ws / "crates" / "app").mkdir(parents=True)
+    (rust_ws / "Cargo.toml").write_text('[workspace]\nmembers = ["crates/app"]\n', encoding="utf-8")
+    (rust_ws / "Cargo.lock").write_text(
+        'version = 3\n[[package]]\nname = "serde"\nversion = "1.0.197"\n'
+        'source = "registry+https://github.com/rust-lang/crates.io-index"\n',
+        encoding="utf-8",
+    )
+    (rust_ws / "crates" / "app" / "Cargo.toml").write_text(
+        '[package]\nname = "app"\nversion = "0.1.0"\n[dependencies]\nserde = "1.0"\n',
+        encoding="utf-8",
+    )
+    assert discover_lockfiles(rust_ws) == [(rust_ws / "Cargo.lock").resolve()]
+    oracle_rust = oracle_extract_records(rust_ws, mode="dir")
+    actual_rust = {
+        (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+        for lf in discover_lockfiles(rust_ws)
+        for pkg in extract_packages(lf, scan_root=rust_ws)
+    }
+    assert actual_rust == oracle_rust == {("crates.io", "serde", "1.0.197", False)}
+
+    # Python workspaces: ancestor uv.lock / poetry.lock / pdm.lock / Pipfile.lock suppress nested pyproject.toml
+    py_mono = tmp_path / "py-mono"
+    for ws_dir, lock_name in (
+        ("ws_uv", "uv.lock"),
+        ("ws_poetry", "poetry.lock"),
+        ("ws_pdm", "pdm.lock"),
+        ("ws_pipfile", "Pipfile.lock"),
+    ):
+        base = py_mono / ws_dir
+        (base / "packages" / "member").mkdir(parents=True)
+        (base / lock_name).write_text("{}", encoding="utf-8")
+        (base / "pyproject.toml").write_text('[project]\nname = "root"\n', encoding="utf-8")
+        (base / "packages" / "member" / "pyproject.toml").write_text(
+            '[project]\nname = "member"\n', encoding="utf-8"
+        )
+    # Sibling standalone project without any ancestor lockfile MUST still be discovered
+    standalone = py_mono / "standalone"
+    standalone.mkdir(parents=True)
+    (standalone / "pyproject.toml").write_text('[project]\nname = "alone"\n', encoding="utf-8")
+
+    discovered_rel = {
+        p.relative_to(py_mono.resolve()).as_posix() for p in discover_lockfiles(py_mono)
+    }
+    assert discovered_rel == {
+        "ws_uv/uv.lock",
+        "ws_poetry/poetry.lock",
+        "ws_pdm/pdm.lock",
+        "ws_pipfile/Pipfile.lock",
+        "standalone/pyproject.toml",
+    }
+
+
+def test_dotnet_csproj_loads_ancestor_directory_build_props_with_precedence_and_boundary(
+    tmp_path: Path,
+) -> None:
+    # Outside scan_root: MUST NOT leak into repo scan
+    (tmp_path / "Directory.Build.props").write_text(
+        "<Project><PropertyGroup><OutsideVer>9.9.9</OutsideVer></PropertyGroup></Project>\n",
+        encoding="utf-8",
+    )
+
+    repo = tmp_path / "repo"
+    (repo / "src" / "App").mkdir(parents=True)
+    (repo / "Directory.Build.props").write_text(
+        """<Project>
+  <PropertyGroup>
+    <NewtonsoftVer>13.0.3</NewtonsoftVer>
+    <SharedVer>1.0.0</SharedVer>
+    <DirectVer>2.0.0</DirectVer>
+  </PropertyGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+    (repo / "Directory.Packages.props").write_text(
+        """<Project>
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <PkgPropsVer>4.0.0</PkgPropsVer>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageVersion Include="Newtonsoft.Json" Version="$(NewtonsoftVer)" />
+    <PackageVersion Include="Serilog" Version="$(SharedVer)" />
+    <PackageVersion Include="NLog" Version="$(PkgPropsVer)" />
+  </ItemGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+    # Child Directory.Build.props overrides parent Directory.Build.props and parent Directory.Packages.props
+    (repo / "src" / "Directory.Build.props").write_text(
+        """<Project>
+  <PropertyGroup>
+    <SharedVer>3.1.1</SharedVer>
+    <PkgPropsVer>4.1.0</PkgPropsVer>
+  </PropertyGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+    csproj = repo / "src" / "App" / "App.csproj"
+    csproj.write_text(
+        """<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" />
+    <PackageReference Include="Serilog" />
+    <PackageReference Include="NLog" />
+    <PackageReference Include="Polly" Version="$(DirectVer)" />
+    <PackageReference Include="LeakedPkg" Version="$(OutsideVer)" />
+  </ItemGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+
+    actual = {
+        (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+        for pkg in extract_packages(csproj, scan_root=repo)
+    }
+    assert actual == {
+        ("NuGet", "Newtonsoft.Json", "13.0.3", False),
+        ("NuGet", "Serilog", "3.1.1", False),
+        ("NuGet", "NLog", "4.1.0", False),
+        ("NuGet", "Polly", "2.0.0", False),
+    }
+
+    # Standalone Directory.Packages.props also resolves $(Prop) from ancestor Directory.Build.props
+    standalone_cpm = tmp_path / "cpm_standalone"
+    standalone_cpm.mkdir()
+    (standalone_cpm / "Directory.Build.props").write_text(
+        "<Project><PropertyGroup><AutoVer>12.0.1</AutoVer></PropertyGroup></Project>\n",
+        encoding="utf-8",
+    )
+    cpm_file = standalone_cpm / "Directory.Packages.props"
+    cpm_file.write_text(
+        """<Project>
+  <ItemGroup>
+    <PackageVersion Include="AutoMapper" Version="$(AutoVer)" />
+  </ItemGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+    standalone_actual = {
+        (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+        for pkg in extract_packages(cpm_file, scan_root=standalone_cpm)
+    }
+    assert standalone_actual == {("NuGet", "AutoMapper", "12.0.1", False)}
+
+
+def test_nuget_maven_gradle_bracket_pin_unwrap_and_range_filtering(tmp_path: Path) -> None:
+    # .csproj: exact [13.0.3] unwrapped; unpinned ranges/wildcards dropped
+    csproj = tmp_path / "App.csproj"
+    csproj.write_text(
+        """<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="[13.0.3]" />
+    <PackageReference Include="RangePkg" Version="[14.0.0,15.0.0)" />
+    <PackageReference Include="WildPkg" Version="14.*" />
+    <PackageReference Include="PlusPkg" Version="1.2.+" />
+    <PackageReference Include="CmpPkg" Version=">=1.0.0" />
+    <PackageReference Include="Serilog" Version="3.1.1" />
+  </ItemGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+    assert {
+        (p.ecosystem, p.name, p.version, p.is_dev) for p in extract_packages(csproj)
+    } == {
+        ("NuGet", "Newtonsoft.Json", "13.0.3", False),
+        ("NuGet", "Serilog", "3.1.1", False),
+    }
+
+    # Directory.Packages.props: exact [13.0.3] unwrapped; ranges/wildcards dropped
+    cpm = tmp_path / "Directory.Packages.props"
+    cpm.write_text(
+        """<Project>
+  <ItemGroup>
+    <PackageVersion Include="Newtonsoft.Json" Version="[13.0.3]" />
+    <PackageVersion Include="RangePkg" Version="[14.0.0,15.0.0)" />
+    <PackageVersion Include="WildPkg" Version="14.*" />
+  </ItemGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+    assert {
+        (p.ecosystem, p.name, p.version, p.is_dev) for p in extract_packages(cpm)
+    } == {("NuGet", "Newtonsoft.Json", "13.0.3", False)}
+
+    # pom.xml: exact [2.0.0] unwrapped; range [1.0.0,2.0.0) blanked out
+    pom = tmp_path / "pom.xml"
+    pom.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>demo</artifactId>
+  <version>1.0.0</version>
+  <dependencies>
+    <dependency><groupId>com.a</groupId><artifactId>exact</artifactId><version>[2.0.0]</version></dependency>
+    <dependency><groupId>com.a</groupId><artifactId>range</artifactId><version>[1.0.0,2.0.0)</version></dependency>
+    <dependency><groupId>com.a</groupId><artifactId>normal</artifactId><version>3.0.0</version></dependency>
+  </dependencies>
+</project>
+""",
+        encoding="utf-8",
+    )
+    assert {
+        (p.ecosystem, p.name, p.version, p.is_dev) for p in extract_packages(pom)
+    } == {
+        ("Maven", "com.a:exact", "2.0.0", False),
+        ("Maven", "com.a:range", "", False),
+        ("Maven", "com.a:normal", "3.0.0", False),
+    }
+
+    # libs.versions.toml: exact [2.0.0] unwrapped; ranges/wildcards/+ blanked out
+    catalog = tmp_path / "libs.versions.toml"
+    catalog.write_text(
+        """[versions]
+exact = "[2.0.0]"
+rng = "[1.0.0,2.0.0)"
+dyn = "1.2.+"
+wild = "14.*"
+norm = "3.0.0"
+
+[libraries]
+exact = { module = "com.a:exact", version.ref = "exact" }
+rng = { module = "com.a:range", version.ref = "rng" }
+dyn = { module = "com.a:dyn", version.ref = "dyn" }
+wild = { module = "com.a:wild", version.ref = "wild" }
+norm = { module = "com.a:normal", version.ref = "norm" }
+""",
+        encoding="utf-8",
+    )
+    assert {
+        (p.ecosystem, p.name, p.version, p.is_dev) for p in extract_packages(catalog)
+    } == {
+        ("Maven", "com.a:exact", "2.0.0", False),
+        ("Maven", "com.a:range", "", False),
+        ("Maven", "com.a:dyn", "", False),
+        ("Maven", "com.a:wild", "", False),
+        ("Maven", "com.a:normal", "3.0.0", False),
+    }
+
+
+def test_requirements_txt_include_confined_to_scan_root(tmp_path: Path) -> None:
+    (tmp_path / "outside.txt").write_text("leaked-pkg==1.0.0\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    (repo / "sub").mkdir(parents=True)
+    (repo / "sub" / "extra.txt").write_text(
+        "click==8.1.7\n-r ../../outside.txt\n", encoding="utf-8"
+    )
+    req = repo / "requirements.txt"
+    req.write_text(
+        "requests==2.31.0\n-r sub/extra.txt\n--requirement ../outside.txt\n",
+        encoding="utf-8",
+    )
+
+    actual = {
+        (p.ecosystem, p.name, p.version, p.is_dev)
+        for p in extract_packages(req, scan_root=repo)
+    }
+    assert actual == {
+        ("PyPI", "requests", "2.31.0", False),
+        ("PyPI", "click", "8.1.7", False),
+    }

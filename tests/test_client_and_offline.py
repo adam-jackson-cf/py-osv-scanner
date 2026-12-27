@@ -23,8 +23,14 @@ from py_osv_scanner.client import (
     validate_api_base_url,
 )
 from py_osv_scanner.models import ExtractedPackage
-from py_osv_scanner.scanner import OfflineScanError, scan_lockfiles
-from py_osv_scanner.versions import compare_versions, is_version_affected
+from py_osv_scanner.parsers import UnsupportedLockfileError
+from py_osv_scanner.scanner import OfflineScanError, scan_directory, scan_lockfiles
+from py_osv_scanner.versions import (
+    compare_versions,
+    is_version_affected,
+    is_version_in_range,
+    normalize_pinned_version,
+)
 
 
 class _MockOsvState:
@@ -523,3 +529,373 @@ def test_offline_osv_store_zip_and_scan(tmp_path: Path) -> None:
         [ExtractedPackage(ecosystem="PyPI", name="requests", version="2.31.0")]
     )
     assert fixed_res == {}
+
+
+def test_osv_client_querybatch_pagination_and_caching(tmp_path: Path) -> None:
+    """Verify OsvClient follows next_page_token across pages and caches full merged results."""
+    batch_requests: list[list[dict[str, Any]]] = []
+    vuln_requests: list[str] = []
+    records = {
+        f"GHSA-page-{i}": {"id": f"GHSA-page-{i}", "summary": f"Paged vuln {i}"}
+        for i in range(1, 6)
+    }
+
+    class PaginatedHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            payload = json.loads(self.rfile.read(length).decode("utf-8"))
+            queries = payload.get("queries", [])
+            batch_requests.append(queries)
+            results: list[dict[str, Any]] = []
+            for q in queries:
+                name = str(q.get("package", {}).get("name", ""))
+                tok = q.get("page_token")
+                if name == "pkg-a":
+                    if tok is None:
+                        results.append({"vulns": [{"id": "GHSA-page-1"}], "next_page_token": "tok-a-2"})
+                    elif tok == "tok-a-2":
+                        results.append({"vulns": [{"id": "GHSA-page-2"}], "next_page_token": "tok-a-3"})
+                    elif tok == "tok-a-3":
+                        results.append({"vulns": [{"id": "GHSA-page-3"}]})
+                    else:
+                        results.append({})
+                elif name == "pkg-b":
+                    results.append({})
+                elif name == "pkg-c":
+                    if tok is None:
+                        results.append({"vulns": [{"id": "GHSA-page-4"}], "next_page_token": "tok-c-2"})
+                    elif tok == "tok-c-2":
+                        # Include duplicate GHSA-page-4 to verify deduplication across pages
+                        results.append({"vulns": [{"id": "GHSA-page-4"}, {"id": "GHSA-page-5"}]})
+                    else:
+                        results.append({})
+                elif name == "pkg-loop":
+                    results.append({"vulns": [{"id": "GHSA-page-1"}], "next_page_token": "stuck-tok"})
+                else:
+                    results.append({})
+            body = json.dumps({"results": results}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            vid = self.path[len("/v1/vulns/") :]
+            vuln_requests.append(vid)
+            record = records.get(vid)
+            if record is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = json.dumps(record).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PaginatedHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        cache_dir = tmp_path / "paged-cache"
+        pkgs = [
+            ExtractedPackage(ecosystem="npm", name="pkg-a", version="1.0.0"),
+            ExtractedPackage(ecosystem="npm", name="pkg-b", version="1.0.0"),
+            ExtractedPackage(ecosystem="npm", name="pkg-c", version="1.0.0"),
+        ]
+        with OsvClient(
+            api_base_url=f"http://127.0.0.1:{port}",
+            cache_dir=cache_dir,
+            max_retries=0,
+        ) as client:
+            first = client.query_packages(pkgs)
+            # Page 1: 3 queries; Page 2: 2 queries (pkg-a, pkg-c); Page 3: 1 query (pkg-a)
+            assert [len(req) for req in batch_requests] == [3, 2, 1]
+            assert [q.get("page_token") for q in batch_requests[1]] == ["tok-a-2", "tok-c-2"]
+            assert [q.get("page_token") for q in batch_requests[2]] == ["tok-a-3"]
+            assert sorted(vuln_requests) == [
+                "GHSA-page-1",
+                "GHSA-page-2",
+                "GHSA-page-3",
+                "GHSA-page-4",
+                "GHSA-page-5",
+            ]
+            assert {
+                ident: [v["id"] for v in vulns] for ident, vulns in first.items()
+            } == {
+                ("npm", "pkg-a", "1.0.0"): ["GHSA-page-1", "GHSA-page-2", "GHSA-page-3"],
+                ("npm", "pkg-c", "1.0.0"): ["GHSA-page-4", "GHSA-page-5"],
+            }
+
+            # Second call hits cached full combined result set (0 POSTs, 0 GETs)
+            batch_requests.clear()
+            vuln_requests.clear()
+            second = client.query_packages(pkgs)
+            assert batch_requests == []
+            assert vuln_requests == []
+            assert {
+                ident: [v["id"] for v in vulns] for ident, vulns in second.items()
+            } == {
+                ("npm", "pkg-a", "1.0.0"): ["GHSA-page-1", "GHSA-page-2", "GHSA-page-3"],
+                ("npm", "pkg-c", "1.0.0"): ["GHSA-page-4", "GHSA-page-5"],
+            }
+
+            # Repeated token loop raises OsvClientError
+            with pytest.raises(OsvClientError, match="pagination loop"):
+                client.query_packages(
+                    [ExtractedPackage(ecosystem="npm", name="pkg-loop", version="1.0.0")]
+                )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_version_range_unordered_events_and_tie_breaking(tmp_path: Path) -> None:
+    """Verify is_version_in_range sorts unordered OSV events with sentinel and tie-break rules."""
+    # Reversed [fixed, introduced]: 2.5.0 must NOT be affected
+    reversed_range = {
+        "type": "SEMVER",
+        "events": [{"fixed": "2.0.0"}, {"introduced": "1.0.0"}],
+    }
+    assert {
+        ver: is_version_in_range(ver, reversed_range, "npm")
+        for ver in ("0.9.9", "1.0.0", "1.5.0", "2.0.0", "2.5.0")
+    } == {
+        "0.9.9": False,
+        "1.0.0": True,
+        "1.5.0": True,
+        "2.0.0": False,
+        "2.5.0": False,
+    }
+
+    # Sentinel "0" appearing after "fixed" must still sort first (even before 0.0.0-alpha)
+    reversed_zero = {
+        "type": "SEMVER",
+        "events": [{"fixed": "0.1.0"}, {"introduced": "0"}],
+    }
+    assert {
+        ver: is_version_in_range(ver, reversed_zero, "npm")
+        for ver in ("0.0.0-alpha", "0.0.1", "0.1.0", "1.0.0")
+    } == {
+        "0.0.0-alpha": True,
+        "0.0.1": True,
+        "0.1.0": False,
+        "1.0.0": False,
+    }
+
+    # Multiple scrambled intervals with both fixed and last_affected
+    scrambled = {
+        "type": "ECOSYSTEM",
+        "events": [
+            {"last_affected": "2.9.0"},
+            {"fixed": "2.0.0"},
+            {"introduced": "2.5.0"},
+            {"introduced": "1.0.0"},
+        ],
+    }
+    assert {
+        ver: is_version_in_range(ver, scrambled, "PyPI")
+        for ver in ("0.9.0", "1.0.0", "1.9.9", "2.0.0", "2.2.0", "2.5.0", "2.9.0", "2.9.1")
+    } == {
+        "0.9.0": False,
+        "1.0.0": True,
+        "1.9.9": True,
+        "2.0.0": False,
+        "2.2.0": False,
+        "2.5.0": True,
+        "2.9.0": True,
+        "2.9.1": False,
+    }
+
+    # Tie-breaking: introduced == last_affected (reversed order) -> exact version IS affected
+    single_ver = {
+        "type": "ECOSYSTEM",
+        "events": [{"last_affected": "1.0.0"}, {"introduced": "1.0.0"}],
+    }
+    assert {
+        ver: is_version_in_range(ver, single_ver, "PyPI")
+        for ver in ("0.9.9", "1.0.0", "1.0.1")
+    } == {"0.9.9": False, "1.0.0": True, "1.0.1": False}
+
+    # Tie-breaking: introduced == fixed (reversed order) -> fixed wins (not affected)
+    empty_interval = {
+        "type": "SEMVER",
+        "events": [{"fixed": "1.0.0"}, {"introduced": "1.0.0"}],
+    }
+    assert {
+        ver: is_version_in_range(ver, empty_interval, "npm")
+        for ver in ("0.9.9", "1.0.0", "1.0.1")
+    } == {"0.9.9": False, "1.0.0": False, "1.0.1": False}
+
+    # Sentinel limit="*" appearing before introduced
+    open_limit = {
+        "type": "SEMVER",
+        "events": [{"limit": "*"}, {"introduced": "1.0.0"}],
+    }
+    assert {
+        ver: is_version_in_range(ver, open_limit, "npm")
+        for ver in ("0.9.9", "1.0.0", "99.0.0")
+    } == {"0.9.9": False, "1.0.0": True, "99.0.0": True}
+
+    # OfflineOsvStore end-to-end check with unordered events + crates.io underscore/hyphen match
+    db_dir = tmp_path / "unordered-db"
+    crates_dir = db_dir / "crates.io"
+    crates_dir.mkdir(parents=True)
+    advisory = {
+        "id": "RUSTSEC-2026-0001",
+        "affected": [
+            {
+                "package": {"ecosystem": "crates.io", "name": "my-crate"},
+                "ranges": [
+                    {
+                        "type": "SEMVER",
+                        "events": [{"fixed": "2.0.0"}, {"introduced": "1.0.0"}],
+                    }
+                ],
+            }
+        ],
+    }
+    (crates_dir / "RUSTSEC-2026-0001.json").write_text(json.dumps(advisory), encoding="utf-8")
+    store = OfflineOsvStore(db_dir)
+    res = store.query_packages(
+        [
+            ExtractedPackage(ecosystem="crates.io", name="my_crate", version="1.5.0"),
+            ExtractedPackage(ecosystem="crates.io", name="my_crate", version="2.5.0"),
+        ]
+    )
+    assert {k: [v["id"] for v in vs] for k, vs in res.items()} == {
+        ("crates.io", "my_crate", "1.5.0"): ["RUSTSEC-2026-0001"],
+    }
+
+
+def test_scan_lockfiles_warns_and_continues_on_malformed_manifests(tmp_path: Path) -> None:
+    """Per-file parse errors record warnings naming display_path and continue scanning."""
+    db_root = tmp_path / "db"
+    pypi_dir = db_root / "PyPI"
+    pypi_dir.mkdir(parents=True)
+    advisory = {
+        "id": "PYSEC-2023-74",
+        "affected": [
+            {
+                "package": {"ecosystem": "PyPI", "name": "requests"},
+                "ranges": [
+                    {
+                        "type": "ECOSYSTEM",
+                        "events": [{"introduced": "2.0.0"}, {"fixed": "2.31.0"}],
+                    }
+                ],
+            }
+        ],
+    }
+    (pypi_dir / "PYSEC-2023-74.json").write_text(json.dumps(advisory), encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    (repo / "dotnet").mkdir(parents=True)
+    (repo / "java").mkdir(parents=True)
+    (repo / "rust").mkdir(parents=True)
+    (repo / "js").mkdir(parents=True)
+    (repo / "dotnet" / "Broken.csproj").write_text("<Project><Unclosed>", encoding="utf-8")
+    (repo / "java" / "pom.xml").write_text(
+        '<?xml version="1.0"?><!DOCTYPE foo><project/>', encoding="utf-8"
+    )
+    (repo / "rust" / "Cargo.toml").write_text("[dependencies\nbroken = =", encoding="utf-8")
+    (repo / "js" / "package-lock.json").write_text("{not-json", encoding="utf-8")
+    (repo / "requirements.txt").write_text("requests==2.30.0\n", encoding="utf-8")
+
+    result = scan_directory(repo, offline=True, offline_db_path=db_root)
+    assert [(s.source_path, [p.package.name for p in s.packages]) for s in result.results] == [
+        ("requirements.txt", ["requests"]),
+    ]
+    assert [v["id"] for v in result.results[0].packages[0].vulnerabilities] == ["PYSEC-2023-74"]
+    assert len(result.warnings) == 4
+    warn_blob = "\n".join(result.warnings)
+    for bad_rel in (
+        "dotnet/Broken.csproj",
+        "java/pom.xml",
+        "rust/Cargo.toml",
+        "js/package-lock.json",
+    ):
+        assert bad_rel in warn_blob
+
+    # Explicit unsupported format still raises UnsupportedLockfileError
+    unknown = repo / "unsupported.xyz"
+    unknown.write_text("hello", encoding="utf-8")
+    with pytest.raises(UnsupportedLockfileError):
+        scan_lockfiles([unknown], offline=True, offline_db_path=db_root)
+
+
+def test_offline_osv_store_does_not_false_positive_on_bracket_or_range_versions(
+    tmp_path: Path,
+) -> None:
+    """Bracket/range/wildcard versions never parse as 0 in OfflineOsvStore or is_version_in_range."""
+    assert normalize_pinned_version("[13.0.3]") == "13.0.3"
+    assert normalize_pinned_version("[ 13.0.3 ]") == "13.0.3"
+    assert normalize_pinned_version("[14.0.0,15.0.0)") == ""
+    assert normalize_pinned_version("(1.0.0,2.0.0]") == ""
+    assert normalize_pinned_version("14.*") == ""
+    assert normalize_pinned_version("1.2.+") == ""
+    assert normalize_pinned_version(">=1.0.0") == ""
+    assert normalize_pinned_version("1.0.0+build.1") == "1.0.0+build.1"
+
+    version_range = {
+        "type": "ECOSYSTEM",
+        "events": [{"introduced": "0"}, {"fixed": "13.0.2"}],
+    }
+    assert is_version_in_range("13.0.1", version_range, "NuGet") is True
+    assert is_version_in_range("13.0.3", version_range, "NuGet") is False
+    for unpinned in ("[13.0.3]", "[14.0.0,15.0.0)", "14.*", "1.2.+", ">=14.0.0"):
+        assert is_version_in_range(unpinned, version_range, "NuGet") is False
+
+    db_root = tmp_path / "nuget-db"
+    nuget_dir = db_root / "NuGet"
+    nuget_dir.mkdir(parents=True)
+    advisory = {
+        "id": "GHSA-5crp-9r3c-p9vr",
+        "affected": [
+            {
+                "package": {"ecosystem": "NuGet", "name": "Newtonsoft.Json"},
+                "ranges": [version_range],
+            }
+        ],
+    }
+    (nuget_dir / "GHSA-5crp-9r3c-p9vr.json").write_text(json.dumps(advisory), encoding="utf-8")
+
+    # Even manually constructed ExtractedPackages with raw brackets/ranges must not match
+    store = OfflineOsvStore(db_root)
+    raw_res = store.query_packages(
+        [
+            ExtractedPackage(ecosystem="NuGet", name="Newtonsoft.Json", version="[13.0.3]"),
+            ExtractedPackage(ecosystem="NuGet", name="Newtonsoft.Json", version="[14.0.0,15.0.0)"),
+            ExtractedPackage(ecosystem="NuGet", name="Newtonsoft.Json", version="13.0.1"),
+        ]
+    )
+    assert {k: [v["id"] for v in vs] for k, vs in raw_res.items()} == {
+        ("NuGet", "Newtonsoft.Json", "13.0.1"): ["GHSA-5crp-9r3c-p9vr"],
+    }
+
+    # End-to-end .csproj scan: [13.0.3] unwrapped (clean), [13.0.1] unwrapped (vuln), ranges dropped
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    (proj / "App.csproj").write_text(
+        """<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="[13.0.3]" />
+    <PackageReference Include="RangeLib" Version="[14.0.0,15.0.0)" />
+    <PackageReference Include="WildLib" Version="14.*" />
+  </ItemGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+    clean_scan = scan_directory(proj, offline=True, offline_db_path=db_root)
+    assert [
+        (p.package.name, p.package.version, len(p.vulnerabilities))
+        for s in clean_scan.results
+        for p in s.packages
+    ] == [("Newtonsoft.Json", "13.0.3", 0)]

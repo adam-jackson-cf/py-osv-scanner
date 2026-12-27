@@ -144,8 +144,9 @@ def _compute_uv_dev_packages(data: dict[str, Any]) -> set[str]:
         dep_names = _extract_uv_dep_names(entry.get("dependencies"))
         opt_deps = entry.get("optional-dependencies")
         if isinstance(opt_deps, dict):
-            for opt_list in opt_deps.values():
-                dep_names |= _extract_uv_dep_names(opt_list)
+            for group_name, opt_list in opt_deps.items():
+                if not _is_dev_group_name(str(group_name)):
+                    dep_names |= _extract_uv_dep_names(opt_list)
         adjacency.setdefault(norm_name, set()).update(dep_names)
 
         source = entry.get("source")
@@ -190,7 +191,7 @@ def parse_uv_lock(content: str, source_path: str = "") -> list[ExtractedPackage]
         if not isinstance(entry, dict):
             continue
         source = entry.get("source")
-        if isinstance(source, dict) and "virtual" in source:
+        if isinstance(source, dict) and ("virtual" in source or "editable" in source):
             continue
         raw_name = entry.get("name")
         raw_version = entry.get("version")
@@ -470,11 +471,21 @@ def parse_pyproject_toml(content: str, source_path: str = "") -> list[ExtractedP
     return _dedupe(packages)
 
 
+def _is_within_root(candidate: Path, scan_root: Path | None) -> bool:
+    if scan_root is None:
+        return True
+    try:
+        return candidate.resolve(strict=False).is_relative_to(scan_root.resolve(strict=False))
+    except ValueError:
+        return False
+
+
 def parse_requirements_txt(
     content: str,
     source_path: str = "",
     *,
     base_dir: Path | None = None,
+    scan_root: Path | None = None,
     _visited: set[Path] | None = None,
     _depth: int = 0,
 ) -> list[ExtractedPackage]:
@@ -496,7 +507,11 @@ def parse_requirements_txt(
             if base_dir is not None and _depth < _MAX_INCLUDE_DEPTH:
                 rel_target = include_match.group(1).strip().strip("\"'")
                 inc_path = (base_dir / rel_target).resolve()
-                if inc_path not in visited and inc_path.is_file():
+                if (
+                    inc_path not in visited
+                    and _is_within_root(inc_path, scan_root)
+                    and inc_path.is_file()
+                ):
                     visited.add(inc_path)
                     inc_content = inc_path.read_text(encoding="utf-8", errors="replace")
                     packages.extend(
@@ -504,6 +519,7 @@ def parse_requirements_txt(
                             inc_content,
                             source_path=source_path,
                             base_dir=inc_path.parent,
+                            scan_root=scan_root,
                             _visited=visited,
                             _depth=_depth + 1,
                         )

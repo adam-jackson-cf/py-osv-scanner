@@ -5,6 +5,26 @@ All notable changes to `py-osv-scanner` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-27
+
+### Fixed
+- **Go `go.mod` `stdlib` extraction:** `parse_go_mod` now extracts `stdlib` from `toolchain go<ver>` (preferred) or `go <ver>` directives, ignoring non-version `default`/`local` toolchains.
+- **Online `/v1/querybatch` pagination:** `OsvClient.query_packages` now follows `next_page_token` until exhausted, deduplicates advisory IDs across pages, detects pagination loops, and atomically caches the full combined result set.
+- **JavaScript lockfile parity:**
+  - `javascript._dedupe` now prefers `is_dev=False` over `is_dev=True` (preventing scoped dev entries from shadowing production dependencies in `package-lock.json`).
+  - `parse_package_lock_json` skips local workspace entries outside `node_modules/` while preserving nested `*/node_modules/*` dependencies.
+  - `parse_bun_lock` skips non-registry protocol versions (`workspace:`, `file:`, `link:`, `git+`, etc.).
+  - `parse_pnpm_lock_yaml` resolves pnpm v9 `is_dev` via BFS over `importers.*` and `snapshots:`.
+- **Offline OSV range matching:** `is_version_in_range` now sorts unordered `events` by ecosystem-aware version order (handling `"0"` and `"*"` sentinels and `introduced`/`fixed`/`last_affected` tie-breaks) and rejects unpinned range/wildcard strings.
+- **Maven `pom.xml` inheritance & BOMs:** Child dependency declarations now override parent declarations by `(groupId, artifactId)` without scope shadowing or version duplication; child imported BOMs override parent `<dependencyManagement>`; and `index_repo_poms` inherits parent `<properties>` (such as `${revision}`) when indexing sibling BOMs.
+- **Case-insensitive NuGet & crates.io fixed-version matching:** `_package_name_matches` (and `OfflineOsvStore` indexing) now normalize `NuGet` case-insensitively and `crates.io` case-insensitively with `_` == `-`.
+- **`uv.lock` workspace handling:** Skips `source = { editable = ... }` local workspace packages and excludes dev `optional-dependencies` from production BFS adjacency in multi-member workspaces.
+- **Workspace lockfile discovery:** `discover_lockfiles` now suppresses nested `Cargo.toml` under ancestor `Cargo.lock` and nested `pyproject.toml` under ancestor Python lockfiles (`uv.lock`, `poetry.lock`, `pdm.lock`, `Pipfile.lock`).
+- **`.NET` `Directory.Build.props` support:** `.csproj` and standalone `Directory.Packages.props` parsers now load MSBuild `<PropertyGroup>` properties from ancestor `Directory.Build.props` files within `scan_root` with child-overrides-parent precedence.
+- **Per-file parse-error resilience:** `scan_lockfiles` now catches per-file XML/TOML/JSON/value decode errors, records a warning naming the offending file, and continues scanning remaining lockfiles/manifests.
+- **NuGet/Maven/Gradle version range normalization:** Unwraps single exact-pin brackets (`[13.0.3]` -> `13.0.3`) and rejects/blanks unpinned ranges and wildcards (`[a,b)`, `*`, `+`, `<`, `>`) across `.csproj`, `Directory.Packages.props`, `pom.xml`, and Gradle version catalogs.
+- **`requirements.txt` `-r` confinement:** `extract_packages` now forwards `scan_root` to `parse_requirements_txt`, skipping `-r`/`--requirement` targets that resolve outside `scan_root`.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import deque
 from typing import Any
 from urllib.parse import unquote
 
@@ -29,13 +30,16 @@ _NON_REGISTRY_PREFIXES = (
 
 
 def _dedupe(packages: list[ExtractedPackage]) -> list[ExtractedPackage]:
-    seen: set[tuple[str, str, str]] = set()
-    result: list[ExtractedPackage] = []
+    by_identity: dict[tuple[str, str, str], ExtractedPackage] = {}
+    order: list[tuple[str, str, str]] = []
     for pkg in packages:
-        if pkg.identity not in seen:
-            seen.add(pkg.identity)
-            result.append(pkg)
-    return result
+        existing = by_identity.get(pkg.identity)
+        if existing is None:
+            by_identity[pkg.identity] = pkg
+            order.append(pkg.identity)
+        elif existing.is_dev and not pkg.is_dev:
+            by_identity[pkg.identity] = pkg
+    return [by_identity[ident] for ident in order]
 
 
 def _parse_npm_alias(raw_version: str) -> tuple[str | None, str]:
@@ -95,14 +99,14 @@ def parse_package_lock_json(content: str, source_path: str = "") -> list[Extract
                 continue
             if meta.get("link") is True:
                 continue
+            if not pkg_path.startswith("node_modules/") and "/node_modules/" not in pkg_path:
+                continue
 
             raw_name = meta.get("name")
             if isinstance(raw_name, str) and raw_name.strip():
                 name = raw_name.strip()
-            elif "node_modules/" in pkg_path:
-                name = pkg_path.rsplit("node_modules/", 1)[-1]
             else:
-                name = pkg_path
+                name = pkg_path.rsplit("node_modules/", 1)[-1]
 
             if not name:
                 continue
@@ -329,8 +333,225 @@ def _split_yaml_key_value(line: str) -> tuple[str, str] | None:
     return None
 
 
+def _extract_flow_mapping_value(flow_text: str, target_key: str) -> str:
+    """Extract a single scalar field from a simple YAML flow mapping like {specifier: ^1.0, version: 1.0.0}."""
+    inner = flow_text.strip()
+    if not (inner.startswith("{") and inner.endswith("}")):
+        return ""
+    body = inner[1:-1]
+    parts: list[str] = []
+    buf: list[str] = []
+    quote_char: str | None = None
+    for ch in body:
+        if quote_char is not None:
+            if ch == quote_char:
+                quote_char = None
+            buf.append(ch)
+        elif ch in ("'", '"'):
+            quote_char = ch
+            buf.append(ch)
+        elif ch == ",":
+            parts.append("".join(buf).strip())
+            buf.clear()
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf).strip())
+    for part in parts:
+        kv = _split_yaml_key_value(part)
+        if kv is not None and kv[0] == target_key:
+            return _strip_quotes(kv[1])
+    return ""
+
+
+def _pnpm_snapshot_key(dep_name: str, raw_ver: str) -> str | None:
+    """Convert a pnpm v9 (dep_name, version_spec) reference into a canonical snapshot node key."""
+    ver = _strip_quotes(raw_ver).strip()
+    if not ver or ver.startswith(_NON_REGISTRY_PREFIXES):
+        return None
+    if ver.startswith("/"):
+        ver = ver[1:]
+    base = ver.split("(", 1)[0]
+    at_idx = base.find("@", 1) if base.startswith("@") else base.find("@")
+    if at_idx > 0:
+        return ver
+    return f"{dep_name}@{ver}"
+
+
+def _pnpm_bfs_reachable(
+    seeds: set[str],
+    adjacency: dict[str, set[str]],
+) -> set[str]:
+    visited: set[str] = set(seeds)
+    queue: deque[str] = deque(seeds)
+    while queue:
+        current = queue.popleft()
+        neighbors = adjacency.get(current)
+        if neighbors is None and "(" in current:
+            neighbors = adjacency.get(current.split("(", 1)[0])
+        if not neighbors:
+            continue
+        for nxt in neighbors:
+            if nxt not in visited:
+                visited.add(nxt)
+                queue.append(nxt)
+    return visited
+
+
+def _parse_pnpm_v9_dev_keys(content: str) -> set[tuple[str, str]]:
+    """Compute dev-only (name, version) keys from pnpm v9 importers + snapshots sections."""
+    lockfile_major = 0
+    has_snapshots = False
+
+    section: str | None = None
+    prod_seeds: set[str] = set()
+    dev_seeds: set[str] = set()
+    snapshots_adj: dict[str, set[str]] = {}
+
+    # Importers state
+    imp_indent: int | None = None
+    imp_sec_indent: int | None = None
+    imp_dep_indent: int | None = None
+    current_imp_section: str | None = None
+    current_imp_dep: str | None = None
+
+    # Snapshots state
+    snap_indent: int | None = None
+    snap_sec_indent: int | None = None
+    current_snap_key: str | None = None
+    current_snap_section: str | None = None
+
+    def record_importer_seed(dep_name: str, ver_val: str) -> None:
+        if current_imp_section not in ("dependencies", "optionalDependencies", "devDependencies"):
+            return
+        snap_key = _pnpm_snapshot_key(dep_name, ver_val)
+        if not snap_key:
+            return
+        if current_imp_section == "devDependencies":
+            dev_seeds.add(snap_key)
+        else:
+            prod_seeds.add(snap_key)
+
+    for raw_line in content.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+
+        if indent == 0:
+            kv = _split_yaml_key_value(stripped)
+            if kv is not None and kv[0] == "lockfileVersion":
+                ver_str = _strip_quotes(kv[1]).split(".", 1)[0]
+                if ver_str.isdigit():
+                    lockfile_major = int(ver_str)
+                section = None
+                continue
+            if stripped == "importers:" or stripped.startswith("importers: "):
+                section = "importers"
+                imp_indent = imp_sec_indent = imp_dep_indent = None
+                current_imp_section = current_imp_dep = None
+            elif stripped == "snapshots:" or stripped.startswith("snapshots: "):
+                section = "snapshots"
+                has_snapshots = True
+                snap_indent = snap_sec_indent = None
+                current_snap_key = current_snap_section = None
+            else:
+                section = None
+            continue
+
+        if section == "importers":
+            if imp_indent is None:
+                imp_indent = indent
+            if indent == imp_indent:
+                current_imp_section = None
+                current_imp_dep = None
+                imp_sec_indent = None
+                imp_dep_indent = None
+                continue
+            if indent > imp_indent:
+                if imp_sec_indent is None or indent <= imp_sec_indent:
+                    imp_sec_indent = indent
+                    imp_dep_indent = None
+                    current_imp_dep = None
+                    kv = _split_yaml_key_value(stripped)
+                    if kv is not None and kv[0] in (
+                        "dependencies",
+                        "optionalDependencies",
+                        "devDependencies",
+                    ):
+                        current_imp_section = kv[0]
+                    else:
+                        current_imp_section = None
+                    continue
+                if current_imp_section is None:
+                    continue
+                if imp_dep_indent is None or indent <= imp_dep_indent:
+                    imp_dep_indent = indent
+                    kv = _split_yaml_key_value(stripped)
+                    if kv is None:
+                        current_imp_dep = None
+                        continue
+                    dep_name, val = kv
+                    current_imp_dep = dep_name
+                    if val.startswith("{"):
+                        inline_ver = _extract_flow_mapping_value(val, "version")
+                        if inline_ver:
+                            record_importer_seed(dep_name, inline_ver)
+                            current_imp_dep = None
+                    elif val and not val.startswith(("{", "[")):
+                        record_importer_seed(dep_name, val)
+                        current_imp_dep = None
+                    continue
+                if current_imp_dep is not None:
+                    kv = _split_yaml_key_value(stripped)
+                    if kv is not None and kv[0] == "version" and kv[1]:
+                        record_importer_seed(current_imp_dep, kv[1])
+            continue
+
+        if section == "snapshots":
+            if snap_indent is None:
+                snap_indent = indent
+            if indent == snap_indent:
+                snap_sec_indent = None
+                current_snap_section = None
+                kv = _split_yaml_key_value(stripped)
+                if kv is None:
+                    current_snap_key = None
+                    continue
+                snap_key = kv[0].lstrip("/")
+                current_snap_key = snap_key
+                snapshots_adj.setdefault(snap_key, set())
+                continue
+            if current_snap_key is None:
+                continue
+            if snap_sec_indent is None or indent <= snap_sec_indent:
+                snap_sec_indent = indent
+                kv = _split_yaml_key_value(stripped)
+                if kv is not None and kv[0] in ("dependencies", "optionalDependencies"):
+                    current_snap_section = kv[0]
+                else:
+                    current_snap_section = None
+                continue
+            if current_snap_section is not None:
+                kv = _split_yaml_key_value(stripped)
+                if kv is not None and kv[1]:
+                    child_key = _pnpm_snapshot_key(kv[0], kv[1])
+                    if child_key:
+                        snapshots_adj.setdefault(current_snap_key, set()).add(child_key)
+
+    if not (has_snapshots or lockfile_major >= 9) or not dev_seeds:
+        return set()
+
+    prod_reachable = _pnpm_bfs_reachable(prod_seeds, snapshots_adj)
+    dev_reachable = _pnpm_bfs_reachable(dev_seeds, snapshots_adj)
+    prod_pkg_keys = {_parse_pnpm_package_key(node) for node in prod_reachable}
+    dev_pkg_keys = {_parse_pnpm_package_key(node) for node in dev_reachable}
+    return dev_pkg_keys - prod_pkg_keys
+
+
 def parse_pnpm_lock_yaml(content: str, source_path: str = "") -> list[ExtractedPackage]:
     """Parse pnpm-lock.yaml (lockfile versions 5, 6, and 9) with zero dependencies."""
+    v9_dev_keys = _parse_pnpm_v9_dev_keys(content)
     packages: list[ExtractedPackage] = []
     in_packages = False
     pkg_indent: int | None = None
@@ -346,15 +567,16 @@ def parse_pnpm_lock_yaml(content: str, source_path: str = "") -> list[ExtractedP
             and current_version is not None
             and not current_version.startswith(("file:", "link:", "workspace:"))
         ):
-                packages.append(
-                    ExtractedPackage(
-                        ecosystem="npm",
-                        name=current_name,
-                        version=current_version,
-                        source_path=source_path,
-                        is_dev=current_dev,
-                    )
+            is_dev = current_dev or ((current_name, current_version) in v9_dev_keys)
+            packages.append(
+                ExtractedPackage(
+                    ecosystem="npm",
+                    name=current_name,
+                    version=current_version,
+                    source_path=source_path,
+                    is_dev=is_dev,
                 )
+            )
         current_name = current_version = None
         current_dev = False
 
@@ -501,6 +723,8 @@ def parse_bun_lock(content: str, source_path: str = "") -> list[ExtractedPackage
             continue
         name = spec[:at_idx]
         version = spec[at_idx + 1 :]
+        if not version or version.startswith(_NON_REGISTRY_PREFIXES):
+            continue
         packages.append(
             ExtractedPackage(
                 ecosystem="npm",

@@ -192,3 +192,67 @@ def test_to_osv_scanner_json_schema() -> None:
 
     all_json = to_osv_scanner_json(scan, include_all_packages=True)
     assert len(all_json["results"][0]["packages"]) == 2
+
+
+def test_fixed_versions_case_insensitive_nuget_and_crates_io() -> None:
+    nuget_vulns = [
+        {
+            "id": "GHSA-nuget-0001",
+            "aliases": ["CVE-2024-21907"],
+            "affected": [
+                {
+                    "package": {"name": "newtonsoft.json", "ecosystem": "NuGet"},
+                    "ranges": [
+                        {
+                            "type": "ECOSYSTEM",
+                            "events": [{"introduced": "0"}, {"fixed": "13.0.1"}],
+                        }
+                    ],
+                },
+                {
+                    "package": {"name": "Other.Package", "ecosystem": "NuGet"},
+                    "ranges": [
+                        {
+                            "type": "ECOSYSTEM",
+                            "events": [{"introduced": "0"}, {"fixed": "9.9.9"}],
+                        }
+                    ],
+                },
+            ],
+        }
+    ]
+    assert fixed_versions_for_package(nuget_vulns, "Newtonsoft.Json", "NuGet") == ["13.0.1"]
+    nuget_groups = build_advisory_groups(nuget_vulns, "Newtonsoft.Json", "NuGet")
+    assert len(nuget_groups) == 1
+    assert nuget_groups[0].fixed_versions == ("13.0.1",)
+
+    crates_vulns = [
+        {
+            "id": "RUSTSEC-2024-0002",
+            "affected": [
+                {
+                    "package": {"name": "Serde-JSON", "ecosystem": "crates.io"},
+                    "ranges": [
+                        {
+                            "type": "SEMVER",
+                            "events": [{"introduced": "0"}, {"fixed": "1.0.115"}],
+                        }
+                    ],
+                },
+                {
+                    "package": {"name": "other_crate", "ecosystem": "crates.io"},
+                    "ranges": [
+                        {
+                            "type": "SEMVER",
+                            "events": [{"introduced": "0"}, {"fixed": "2.0.0"}],
+                        }
+                    ],
+                },
+            ],
+        }
+    ]
+    assert fixed_versions_for_package(crates_vulns, "serde_json", "crates.io") == ["1.0.115"]
+    crates_groups = build_advisory_groups(crates_vulns, "serde_json", "crates.io")
+    assert len(crates_groups) == 1
+    assert crates_groups[0].fixed_versions == ("1.0.115",)
+    assert fixed_versions_for_package(crates_vulns, "unrelated_crate", "crates.io") == []

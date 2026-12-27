@@ -24,11 +24,28 @@ def _strip_v_prefix(version: str) -> str:
     return version
 
 
+def _extract_go_version(raw: str) -> str:
+    ver = _unquote(raw).strip()
+    if ver.startswith("go") and len(ver) > 2 and ver[2].isdigit():
+        ver = ver[2:]
+    ver = _strip_v_prefix(ver)
+    return ver if ver and ver[0].isdigit() else ""
+
+
+def _extract_toolchain_version(raw: str) -> str:
+    tok = _unquote(raw).strip()
+    if tok.startswith("go") and len(tok) > 2 and tok[2].isdigit():
+        return tok[2:]
+    return ""
+
+
 def parse_go_mod(content: str, source_path: str = "") -> list[ExtractedPackage]:
-    """Parse a go.mod file including require and replace directives."""
+    """Parse a go.mod file including go/toolchain stdlib, require, and replace directives."""
     requires: list[tuple[str, str]] = []
     replaces_exact: dict[tuple[str, str], tuple[str, str]] = {}
     replaces_any: dict[str, tuple[str, str]] = {}
+    go_version = ""
+    toolchain_version = ""
 
     block: str | None = None
 
@@ -83,7 +100,15 @@ def parse_go_mod(content: str, source_path: str = "") -> list[ExtractedPackage]:
 
         tokens = line.split()
         directive = tokens[0]
-        if directive in ("require", "replace"):
+        if directive == "go" and len(tokens) >= 2:
+            extracted = _extract_go_version(tokens[1])
+            if extracted:
+                go_version = extracted
+        elif directive == "toolchain" and len(tokens) >= 2:
+            extracted = _extract_toolchain_version(tokens[1])
+            if extracted:
+                toolchain_version = extracted
+        elif directive in ("require", "replace"):
             rest = tokens[1:]
             if rest and rest[0] == "(":
                 block = directive
@@ -118,6 +143,19 @@ def parse_go_mod(content: str, source_path: str = "") -> list[ExtractedPackage]:
         if pkg.identity not in seen:
             seen.add(pkg.identity)
             packages.append(pkg)
+
+    stdlib_version = toolchain_version or go_version
+    if stdlib_version:
+        stdlib_pkg = ExtractedPackage(
+            ecosystem="Go",
+            name="stdlib",
+            version=stdlib_version,
+            source_path=source_path,
+        )
+        if stdlib_pkg.identity not in seen:
+            seen.add(stdlib_pkg.identity)
+            packages.append(stdlib_pkg)
+
     return packages
 
 

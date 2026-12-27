@@ -191,6 +191,7 @@ def extract_packages(
             text,
             source_path=display_path,
             base_dir=base_dir,
+            scan_root=resolved_scan_root,
         )
     if parser is parse_pom_xml:
         return parse_pom_xml(
@@ -202,6 +203,13 @@ def extract_packages(
         )
     if parser is parse_csproj:
         return parse_csproj(
+            text,
+            source_path=display_path,
+            base_dir=base_dir,
+            scan_root=resolved_scan_root,
+        )
+    if parser is parse_directory_packages_props:
+        return parse_directory_packages_props(
             text,
             source_path=display_path,
             base_dir=base_dir,

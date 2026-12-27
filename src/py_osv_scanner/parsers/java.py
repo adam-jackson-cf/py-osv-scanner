@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from py_osv_scanner.models import ExtractedPackage
+from py_osv_scanner.versions import normalize_pinned_version
 
 _PROP_RE = re.compile(r"\$\{([^}]+)\}")
 _FORBIDDEN_XML_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
@@ -94,28 +95,57 @@ def index_repo_poms(
     for current_str, dirnames, filenames in os.walk(resolved_root, topdown=True):
         dirnames[:] = sorted(d for d in dirnames if d not in excluded_dirs)
         if "pom.xml" in filenames:
-            candidates.append(Path(current_str) / "pom.xml")
+            candidates.append((Path(current_str) / "pom.xml").resolve(strict=False))
 
-    for pom in sorted(candidates):
-        try:
-            text = pom.read_text(encoding="utf-8", errors="replace")
-            root = _parse_pom_xml_safe(text)
-        except (OSError, ET.ParseError, ValueError):
-            continue
+    parsed_roots: dict[Path, ET.Element | None] = {}
+    props_cache: dict[Path, dict[str, str]] = {}
+
+    def get_root(pom_path: Path) -> ET.Element | None:
+        if pom_path not in parsed_roots:
+            try:
+                text = pom_path.read_text(encoding="utf-8", errors="replace")
+                parsed_roots[pom_path] = _parse_pom_xml_safe(text)
+            except (OSError, ET.ParseError, ValueError):
+                parsed_roots[pom_path] = None
+        return parsed_roots[pom_path]
+
+    def resolve_props(pom_path: Path, stack: frozenset[Path]) -> dict[str, str]:
+        if pom_path in props_cache:
+            return props_cache[pom_path]
+        root = get_root(pom_path)
+        if root is None:
+            props_cache[pom_path] = {}
+            return {}
+
+        parent_props: dict[str, str] = {}
         parent_el = _find_child(root, "parent")
         parent_group = _child_text(parent_el, "groupId") if parent_el is not None else None
         parent_version = _child_text(parent_el, "version") if parent_el is not None else None
-        group_id = _child_text(root, "groupId") or parent_group or ""
-        artifact_id = _child_text(root, "artifactId") or ""
-        version = _child_text(root, "version") or parent_version or ""
+        if parent_el is not None:
+            rel_el = _find_child(parent_el, "relativePath")
+            rel_text = (rel_el.text or "").strip() if rel_el is not None else "../pom.xml"
+            if rel_text:
+                parent_path = (pom_path.parent / rel_text).resolve(strict=False)
+                if parent_path.is_dir():
+                    parent_path = (parent_path / "pom.xml").resolve(strict=False)
+                if (
+                    parent_path.is_file()
+                    and _is_within_root(parent_path, resolved_root)
+                    and parent_path not in stack
+                ):
+                    parent_props = resolve_props(parent_path, stack | {parent_path})
 
-        props: dict[str, str] = {}
+        props = dict(parent_props)
         if parent_group:
             props["project.parent.groupId"] = parent_group
             props["parent.groupId"] = parent_group
         if parent_version:
             props["project.parent.version"] = parent_version
             props["parent.version"] = parent_version
+
+        group_id = _child_text(root, "groupId") or parent_group or props.get("project.groupId") or ""
+        artifact_id = _child_text(root, "artifactId") or ""
+        version = _child_text(root, "version") or parent_version or props.get("project.version") or ""
         if group_id:
             props["project.groupId"] = group_id
             props["pom.groupId"] = group_id
@@ -132,6 +162,21 @@ def index_repo_poms(
                 if prop.text is not None:
                     props[_local_tag(prop.tag)] = prop.text.strip()
 
+        props_cache[pom_path] = props
+        return props
+
+    for pom in sorted(candidates):
+        root = get_root(pom)
+        if root is None:
+            continue
+        props = resolve_props(pom, frozenset({pom}))
+        parent_el = _find_child(root, "parent")
+        parent_group = _child_text(parent_el, "groupId") if parent_el is not None else None
+        parent_version = _child_text(parent_el, "version") if parent_el is not None else None
+        group_id = _child_text(root, "groupId") or parent_group or props.get("project.groupId") or ""
+        artifact_id = _child_text(root, "artifactId") or ""
+        version = _child_text(root, "version") or parent_version or props.get("project.version") or ""
+
         resolved_gid = _interpolate(group_id, props)
         resolved_aid = _interpolate(artifact_id, props)
         resolved_ver = _interpolate(version, props)
@@ -145,7 +190,7 @@ def index_repo_poms(
         ):
             index.setdefault(
                 f"{resolved_gid}:{resolved_aid}:{resolved_ver}",
-                pom.resolve(strict=False),
+                pom,
             )
     return index
 
@@ -174,7 +219,7 @@ def _resolve_pom_context(
     base_dir: Path | None,
     scan_root: Path | None,
     repo_poms: dict[str, Path] | None,
-    visited: set[Path],
+    visited: frozenset[Path],
     inherited_props: dict[str, str] | None = None,
 ) -> tuple[
     dict[str, str],
@@ -202,7 +247,6 @@ def _resolve_pom_context(
                 and _is_within_root(parent_path, scan_root)
                 and parent_path not in visited
             ):
-                visited.add(parent_path)
                 try:
                     parent_text = parent_path.read_text(encoding="utf-8", errors="replace")
                     parent_root = _parse_pom_xml_safe(parent_text)
@@ -214,7 +258,7 @@ def _resolve_pom_context(
                         base_dir=parent_path.parent,
                         scan_root=scan_root,
                         repo_poms=repo_poms,
-                        visited=visited,
+                        visited=visited | {parent_path},
                     )
 
     props: dict[str, str] = dict(inherited_props) if inherited_props else {}
@@ -247,7 +291,8 @@ def _resolve_pom_context(
             if prop.text is not None:
                 props[_local_tag(prop.tag)] = prop.text.strip()
 
-    managed: dict[tuple[str, str], str] = dict(parent_managed)
+    own_direct_managed: dict[tuple[str, str], str] = {}
+    own_bom_managed: dict[tuple[str, str], str] = {}
     dep_mgmt = _find_child(root, "dependencyManagement")
     if dep_mgmt is not None:
         mgmt_deps = _find_child(dep_mgmt, "dependencies")
@@ -277,7 +322,6 @@ def _resolve_pom_context(
                         and _is_within_root(bom_path, scan_root)
                         and bom_path not in visited
                     ):
-                        visited.add(bom_path)
                         try:
                             bom_text = bom_path.read_text(encoding="utf-8", errors="replace")
                             bom_root = _parse_pom_xml_safe(bom_text)
@@ -289,17 +333,38 @@ def _resolve_pom_context(
                                 base_dir=bom_path.parent,
                                 scan_root=scan_root,
                                 repo_poms=repo_poms,
-                                visited=visited,
+                                visited=visited | {bom_path},
                                 inherited_props=props,
                             )
                             for key, val in bom_managed.items():
-                                managed.setdefault(key, val)
+                                own_bom_managed.setdefault(key, val)
                     continue
-                managed[(resolved_gid, resolved_aid)] = resolved_ver
+                own_direct_managed[(resolved_gid, resolved_aid)] = resolved_ver
+
+    managed: dict[tuple[str, str], str] = dict(parent_managed)
+    managed.update(own_bom_managed)
+    managed.update(own_direct_managed)
 
     own_deps = _extract_raw_deps(root)
-    combined_deps = [*parent_deps, *own_deps]
-    return props, managed, combined_deps, repo_poms
+    own_by_coord: dict[tuple[str, str], tuple[str, str, str | None, str]] = {}
+    for gid, aid, raw_ver, scope in own_deps:
+        dep_key = (_interpolate(gid, props), _interpolate(aid, props))
+        existing = own_by_coord.get(dep_key)
+        if existing is None:
+            own_by_coord[dep_key] = (gid, aid, raw_ver, scope)
+        elif existing[3] == "test" and scope != "test":
+            own_by_coord[dep_key] = (gid, aid, raw_ver or existing[2], scope)
+        elif existing[2] is None and raw_ver is not None and existing[3] == scope:
+            own_by_coord[dep_key] = (gid, aid, raw_ver, scope)
+
+    merged_by_coord: dict[tuple[str, str], tuple[str, str, str | None, str]] = {}
+    for gid, aid, raw_ver, scope in parent_deps:
+        dep_key = (_interpolate(gid, props), _interpolate(aid, props))
+        merged_by_coord[dep_key] = (gid, aid, raw_ver, scope)
+    for dep_key, dep_entry in own_by_coord.items():
+        merged_by_coord[dep_key] = dep_entry
+
+    return props, managed, list(merged_by_coord.values()), repo_poms
 
 
 def parse_pom_xml(
@@ -312,23 +377,23 @@ def parse_pom_xml(
 ) -> list[ExtractedPackage]:
     """Parse a Maven pom.xml safely with parent POM and sibling BOM resolution."""
     root = _parse_pom_xml_safe(content)
-    visited: set[Path] = set()
+    initial_visited: set[Path] = set()
     if base_dir is None and source_path:
         candidate = Path(source_path)
         if candidate.is_file():
             base_dir = candidate.parent
-            visited.add(candidate.resolve(strict=False))
+            initial_visited.add(candidate.resolve(strict=False))
     elif base_dir is not None:
         pom_candidate = (base_dir / "pom.xml").resolve(strict=False)
         if pom_candidate.is_file():
-            visited.add(pom_candidate)
+            initial_visited.add(pom_candidate)
 
     props, managed, raw_deps, _ = _resolve_pom_context(
         root,
         base_dir=base_dir,
         scan_root=scan_root,
         repo_poms=repo_poms,
-        visited=visited,
+        visited=frozenset(initial_visited),
     )
 
     seen: set[tuple[str, str, str]] = set()
@@ -341,8 +406,7 @@ def parse_pom_xml(
         else:
             managed_ver = managed.get((resolved_gid, resolved_aid), "")
             resolved_ver = _interpolate(managed_ver, props) if managed_ver else ""
-        if "${" in resolved_ver:
-            resolved_ver = ""
+        resolved_ver = "" if "${" in resolved_ver else normalize_pinned_version(resolved_ver)
         pkg = ExtractedPackage(
             ecosystem="Maven",
             name=f"{resolved_gid}:{resolved_aid}",
@@ -445,6 +509,7 @@ def parse_gradle_version_catalog(content: str, source_path: str = "") -> list[Ex
 
         if not coord:
             continue
+        version = normalize_pinned_version(version)
         pkg = ExtractedPackage(
             ecosystem="Maven",
             name=coord,

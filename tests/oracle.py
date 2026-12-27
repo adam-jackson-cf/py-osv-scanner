@@ -33,6 +33,7 @@ def oracle_extract_records(
     mode: str = "lockfile",
     lockfile_spec: str | None = None,
     plugins: Sequence[str] | None = None,
+    config_path: Path | None = None,
 ) -> set[tuple[str, str, str, bool]]:
     """Run real osv-scanner offline and return (ecosystem, name, version, is_dev) tuples."""
     binary = find_osv_scanner()
@@ -51,6 +52,8 @@ def oracle_extract_records(
         "--verbosity",
         "error",
     ]
+    if config_path is not None:
+        cmd.extend(["--config", str(config_path)])
     if plugins:
         for plugin in plugins:
             cmd.extend(["--x-plugins", plugin])
@@ -87,6 +90,7 @@ def oracle_extract_tuples(
     mode: str = "lockfile",
     lockfile_spec: str | None = None,
     plugins: Sequence[str] | None = None,
+    config_path: Path | None = None,
 ) -> set[tuple[str, str, str]]:
     """Run real osv-scanner offline and return extracted (ecosystem, name, version) tuples."""
     return {
@@ -96,6 +100,7 @@ def oracle_extract_tuples(
             mode=mode,
             lockfile_spec=lockfile_spec,
             plugins=plugins,
+            config_path=config_path,
         )
     }
 
@@ -105,6 +110,7 @@ def oracle_scan_live(
     *,
     mode: str = "lockfile",
     lockfile_spec: str | None = None,
+    config_path: Path | None = None,
 ) -> dict[str, Any]:
     """Run real osv-scanner live against api.osv.dev and return parsed JSON."""
     binary = find_osv_scanner()
@@ -122,6 +128,8 @@ def oracle_scan_live(
         "--verbosity",
         "error",
     ]
+    if config_path is not None:
+        cmd.extend(["--config", str(config_path)])
     if mode == "lockfile":
         cmd.extend(["--lockfile", lockfile_spec or str(target)])
     else:
