@@ -44,22 +44,33 @@ def _normalize_cargo_version(raw: str) -> str:
     return match.group(1) if match else ""
 
 
+def _safe_resolve(path: Path) -> Path | None:
+    try:
+        return path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+
+
 def _load_ancestor_workspace_deps(
     base_dir: Path,
     scan_root: Path | None,
 ) -> dict[str, tuple[str, str]]:
     """Collect [workspace.dependencies] from ancestor Cargo.toml files."""
     resolved: dict[str, tuple[str, str]] = {}
-    root_resolved = scan_root.resolve(strict=False) if scan_root is not None else None
-    start = base_dir.resolve(strict=False)
+    root_resolved = _safe_resolve(scan_root) if scan_root is not None else None
+    start = _safe_resolve(base_dir)
+    if start is None or (scan_root is not None and root_resolved is None):
+        return resolved
     for depth, directory in enumerate(start.parents):
         if depth >= _MAX_ANCESTOR_DEPTH:
             break
         if root_resolved is not None and not directory.is_relative_to(root_resolved):
             break
-        candidate = (directory / "Cargo.toml").resolve(strict=False)
-        if candidate.is_file() and (
-            root_resolved is None or candidate.is_relative_to(root_resolved)
+        candidate = _safe_resolve(directory / "Cargo.toml")
+        if (
+            candidate is not None
+            and candidate.is_file()
+            and (root_resolved is None or candidate.is_relative_to(root_resolved))
         ):
             try:
                 ws_data = tomllib.loads(candidate.read_text(encoding="utf-8", errors="replace"))

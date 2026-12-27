@@ -124,11 +124,21 @@ def _parse_cpm_root(
     return props, package_versions, global_refs
 
 
+def _safe_resolve(path: Path) -> Path | None:
+    try:
+        return path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+
+
 def _is_within_root(candidate: Path, root_resolved: Path | None) -> bool:
     if root_resolved is None:
         return True
+    resolved_candidate = _safe_resolve(candidate)
+    if resolved_candidate is None:
+        return False
     try:
-        return candidate.resolve(strict=False).is_relative_to(root_resolved)
+        return resolved_candidate.is_relative_to(root_resolved)
     except ValueError:
         return False
 
@@ -139,16 +149,22 @@ def _load_ancestor_build_props(
 ) -> dict[str, str]:
     """Walk ancestor directories from ``base_dir`` up to ``scan_root`` for Directory.Build.props."""
     props: dict[str, str] = {}
-    root_resolved = scan_root.resolve(strict=False) if scan_root is not None else None
-    start = base_dir.resolve(strict=False)
+    root_resolved = _safe_resolve(scan_root) if scan_root is not None else None
+    start = _safe_resolve(base_dir)
+    if start is None or (scan_root is not None and root_resolved is None):
+        return props
 
     for depth, directory in enumerate((start, *start.parents)):
         if depth > _MAX_ANCESTOR_DEPTH:
             break
         if root_resolved is not None and not directory.is_relative_to(root_resolved):
             break
-        build_props_file = (directory / "Directory.Build.props").resolve(strict=False)
-        if build_props_file.is_file() and _is_within_root(build_props_file, root_resolved):
+        build_props_file = _safe_resolve(directory / "Directory.Build.props")
+        if (
+            build_props_file is not None
+            and build_props_file.is_file()
+            and _is_within_root(build_props_file, root_resolved)
+        ):
             try:
                 text = build_props_file.read_text(encoding="utf-8", errors="replace")
                 build_root = _parse_xml_safe(text, "Directory.Build.props")
@@ -217,16 +233,22 @@ def _load_ancestor_cpm(
     props: dict[str, str] = {}
     central_versions: dict[str, str] = {}
     global_refs: list[tuple[str, str]] = []
-    root_resolved = scan_root.resolve(strict=False) if scan_root is not None else None
-    start = base_dir.resolve(strict=False)
+    root_resolved = _safe_resolve(scan_root) if scan_root is not None else None
+    start = _safe_resolve(base_dir)
+    if start is None or (scan_root is not None and root_resolved is None):
+        return props, central_versions, global_refs
 
     for depth, directory in enumerate((start, *start.parents)):
         if depth > _MAX_ANCESTOR_DEPTH:
             break
         if root_resolved is not None and not directory.is_relative_to(root_resolved):
             break
-        props_file = (directory / "Directory.Packages.props").resolve(strict=False)
-        if props_file.is_file() and _is_within_root(props_file, root_resolved):
+        props_file = _safe_resolve(directory / "Directory.Packages.props")
+        if (
+            props_file is not None
+            and props_file.is_file()
+            and _is_within_root(props_file, root_resolved)
+        ):
             try:
                 text = props_file.read_text(encoding="utf-8", errors="replace")
                 cpm_root = _parse_xml_safe(text, "Directory.Packages.props")
@@ -239,8 +261,12 @@ def _load_ancestor_cpm(
                 for key, val in c_versions.items():
                     central_versions.setdefault(key, val)
                 global_refs.extend(c_globals)
-        build_props_file = (directory / "Directory.Build.props").resolve(strict=False)
-        if build_props_file.is_file() and _is_within_root(build_props_file, root_resolved):
+        build_props_file = _safe_resolve(directory / "Directory.Build.props")
+        if (
+            build_props_file is not None
+            and build_props_file.is_file()
+            and _is_within_root(build_props_file, root_resolved)
+        ):
             try:
                 text = build_props_file.read_text(encoding="utf-8", errors="replace")
                 build_root = _parse_xml_safe(text, "Directory.Build.props")

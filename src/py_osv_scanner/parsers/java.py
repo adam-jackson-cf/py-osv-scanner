@@ -74,11 +74,22 @@ def _interpolate(value: str, props: dict[str, str]) -> str:
     return current
 
 
+def _safe_resolve(path: Path) -> Path | None:
+    try:
+        return path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+
+
 def _is_within_root(candidate: Path, scan_root: Path | None) -> bool:
     if scan_root is None:
         return True
+    resolved_candidate = _safe_resolve(candidate)
+    resolved_root = _safe_resolve(scan_root)
+    if resolved_candidate is None or resolved_root is None:
+        return False
     try:
-        return candidate.resolve(strict=False).is_relative_to(scan_root.resolve(strict=False))
+        return resolved_candidate.is_relative_to(resolved_root)
     except ValueError:
         return False
 
@@ -89,14 +100,16 @@ def index_repo_poms(
     excluded_dirs: frozenset[str] = _DEFAULT_POM_SKIP_DIRS,
 ) -> dict[str, Path]:
     """Index all pom.xml files under ``scan_root`` by ``groupId:artifactId:version``."""
-    resolved_root = scan_root.resolve(strict=False)
+    resolved_root = _safe_resolve(scan_root)
+    if resolved_root is None:
+        return {}
     index: dict[str, Path] = {}
     candidates: list[Path] = []
     for current_str, dirnames, filenames in os.walk(resolved_root, topdown=True):
         dirnames[:] = sorted(d for d in dirnames if d not in excluded_dirs)
         if "pom.xml" in filenames:
-            candidate = (Path(current_str) / "pom.xml").resolve(strict=False)
-            if _is_within_root(candidate, resolved_root):
+            candidate = _safe_resolve(Path(current_str) / "pom.xml")
+            if candidate is not None and _is_within_root(candidate, resolved_root):
                 candidates.append(candidate)
 
     parsed_roots: dict[Path, ET.Element | None] = {}
@@ -130,11 +143,12 @@ def index_repo_poms(
             rel_el = _find_child(parent_el, "relativePath")
             rel_text = (rel_el.text or "").strip() if rel_el is not None else "../pom.xml"
             if rel_text:
-                parent_path = (pom_path.parent / rel_text).resolve(strict=False)
-                if parent_path.is_dir():
-                    parent_path = (parent_path / "pom.xml").resolve(strict=False)
+                parent_path = _safe_resolve(pom_path.parent / rel_text)
+                if parent_path is not None and parent_path.is_dir():
+                    parent_path = _safe_resolve(parent_path / "pom.xml")
                 if (
-                    parent_path.is_file()
+                    parent_path is not None
+                    and parent_path.is_file()
                     and _is_within_root(parent_path, resolved_root)
                     and parent_path not in stack
                 ):
@@ -244,11 +258,12 @@ def _resolve_pom_context(
         rel_el = _find_child(parent_el, "relativePath")
         rel_text = (rel_el.text or "").strip() if rel_el is not None else "../pom.xml"
         if rel_text:
-            parent_path = (base_dir / rel_text).resolve(strict=False)
-            if parent_path.is_dir():
-                parent_path = (parent_path / "pom.xml").resolve(strict=False)
+            parent_path = _safe_resolve(base_dir / rel_text)
+            if parent_path is not None and parent_path.is_dir():
+                parent_path = _safe_resolve(parent_path / "pom.xml")
             if (
-                parent_path.is_file()
+                parent_path is not None
+                and parent_path.is_file()
                 and _is_within_root(parent_path, scan_root)
                 and parent_path not in visited
             ):

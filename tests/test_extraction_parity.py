@@ -2194,3 +2194,125 @@ serde = "1.0.197"
         (p.ecosystem, p.name, p.version, p.is_dev)
         for p in extract_packages(member_cargo, scan_root=repo)
     } == {("crates.io", "serde", "1.0.197", False)}
+
+
+def test_cyclic_symlinks_in_secondary_manifests_are_skipped_gracefully(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cyclic symlinks (raising RuntimeError on Python 3.12 / ELOOP) must be skipped cleanly."""
+    repo = tmp_path / "repo"
+    (repo / "bom").mkdir(parents=True)
+    (repo / "child").mkdir(parents=True)
+    (repo / "src" / "App").mkdir(parents=True)
+    (repo / "standalone_cpm").mkdir(parents=True)
+    (repo / "crates" / "app").mkdir(parents=True)
+
+    try:
+        (repo / "bom" / "pom.xml").symlink_to(repo / "bom" / "pom.xml")
+        (repo / "Directory.Packages.props").symlink_to(repo / "Directory.Packages.props")
+        (repo / "Directory.Build.props").symlink_to(repo / "Directory.Build.props")
+        (repo / "Cargo.toml").symlink_to(repo / "Cargo.toml")
+        (repo / "loop.txt").symlink_to(repo / "loop.txt")
+    except OSError:
+        pytest.skip("Symlinks not supported in this test environment")
+
+    child_pom = repo / "child" / "pom.xml"
+    child_pom.write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>com.example</groupId>
+    <artifactId>loop-parent</artifactId>
+    <version>1.0.0</version>
+    <relativePath>../bom/pom.xml</relativePath>
+  </parent>
+  <artifactId>child</artifactId>
+  <dependencies>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>2.0.12</version>
+    </dependency>
+  </dependencies>
+</project>
+""",
+        encoding="utf-8",
+    )
+    csproj = repo / "src" / "App" / "App.csproj"
+    csproj.write_text(
+        """<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="LocalPkg" Version="2.0.0" />
+  </ItemGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+    standalone_cpm = repo / "standalone_cpm" / "Directory.Packages.props"
+    standalone_cpm.write_text(
+        """<Project>
+  <ItemGroup>
+    <PackageVersion Include="PinnedPkg" Version="3.0.0" />
+  </ItemGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+    member_cargo = repo / "crates" / "app" / "Cargo.toml"
+    member_cargo.write_text(
+        """[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = "1.0.197"
+""",
+        encoding="utf-8",
+    )
+    req = repo / "requirements.txt"
+    req.write_text("requests==2.31.0\n-r loop.txt\n", encoding="utf-8")
+
+    # Simulate Python 3.12's RuntimeError on cyclic symlink resolution across all Python versions
+    orig_resolve = Path.resolve
+    cyclic_names = {"loop.txt", "Directory.Packages.props", "Directory.Build.props"}
+
+    def resolve_raising_on_cycles(self: Path, strict: bool = False) -> Path:
+        if (
+            self.is_symlink()
+            and (
+                self.name in cyclic_names
+                or (self.name == "pom.xml" and self.parent.name == "bom")
+                or (self.name == "Cargo.toml" and self.parent == repo.resolve())
+            )
+        ):
+            raise RuntimeError(f"Symlink loop from {self}")
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolve_raising_on_cycles)
+
+    assert index_repo_poms(repo) == {
+        "com.example:child:1.0.0": orig_resolve(child_pom),
+    }
+    assert {
+        (p.ecosystem, p.name, p.version, p.is_dev)
+        for p in extract_packages(child_pom, scan_root=repo)
+    } == {("Maven", "org.slf4j:slf4j-api", "2.0.12", False)}
+    assert {
+        (p.ecosystem, p.name, p.version, p.is_dev)
+        for p in extract_packages(csproj, scan_root=repo)
+    } == {("NuGet", "LocalPkg", "2.0.0", False)}
+    assert {
+        (p.ecosystem, p.name, p.version, p.is_dev)
+        for p in extract_packages(standalone_cpm, scan_root=repo)
+    } == {("NuGet", "PinnedPkg", "3.0.0", False)}
+    assert {
+        (p.ecosystem, p.name, p.version, p.is_dev)
+        for p in extract_packages(member_cargo, scan_root=repo)
+    } == {("crates.io", "serde", "1.0.197", False)}
+    assert {
+        (p.ecosystem, p.name, p.version, p.is_dev)
+        for p in extract_packages(req, scan_root=repo)
+    } == {("PyPI", "requests", "2.31.0", False)}

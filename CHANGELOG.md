@@ -5,6 +5,11 @@ All notable changes to `py-osv-scanner` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.5] - 2026-12-27
+
+### Fixed
+- **Cyclic symlink resilience in secondary manifest parsers:** Guarded `Path.resolve()` and secondary manifest reads against `(OSError, RuntimeError)` in Maven (`java.py`), `.NET` (`dotnet.py`), Rust (`rust.py`), and `requirements.txt` (`python.py`) so cyclic symlinks (which raise `RuntimeError` on Python 3.12) or unreadable includes are skipped gracefully without aborting scans.
+
 ## [0.2.4] - 2026-12-27
 
 ### Fixed

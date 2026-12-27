@@ -471,11 +471,22 @@ def parse_pyproject_toml(content: str, source_path: str = "") -> list[ExtractedP
     return _dedupe(packages)
 
 
+def _safe_resolve(path: Path) -> Path | None:
+    try:
+        return path.resolve(strict=False)
+    except (OSError, RuntimeError):
+        return None
+
+
 def _is_within_root(candidate: Path, scan_root: Path | None) -> bool:
     if scan_root is None:
         return True
+    resolved_candidate = _safe_resolve(candidate)
+    resolved_root = _safe_resolve(scan_root)
+    if resolved_candidate is None or resolved_root is None:
+        return False
     try:
-        return candidate.resolve(strict=False).is_relative_to(scan_root.resolve(strict=False))
+        return resolved_candidate.is_relative_to(resolved_root)
     except ValueError:
         return False
 
@@ -506,14 +517,18 @@ def parse_requirements_txt(
         if include_match:
             if base_dir is not None and _depth < _MAX_INCLUDE_DEPTH:
                 rel_target = include_match.group(1).strip().strip("\"'")
-                inc_path = (base_dir / rel_target).resolve()
+                inc_path = _safe_resolve(base_dir / rel_target)
                 if (
-                    inc_path not in visited
+                    inc_path is not None
+                    and inc_path not in visited
                     and _is_within_root(inc_path, scan_root)
                     and inc_path.is_file()
                 ):
                     visited.add(inc_path)
-                    inc_content = inc_path.read_text(encoding="utf-8", errors="replace")
+                    try:
+                        inc_content = inc_path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        continue
                     packages.extend(
                         parse_requirements_txt(
                             inc_content,
