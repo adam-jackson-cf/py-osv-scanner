@@ -842,6 +842,7 @@ class OfflineOsvStore:
         self._index: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self._indexed_ids: dict[tuple[str, str], set[str]] = {}
         self._loaded_ecosystems: set[str] = set()
+        self._loaded_root_json = False
         self._loaded_all = False
 
     def _index_record(self, record: dict[str, Any]) -> None:
@@ -923,9 +924,9 @@ class OfflineOsvStore:
                 self._load_zip(top_zip)
                 self._loaded_all = True
                 return
-            self._load_json_dir(self.db_path)
-            self._loaded_all = True
-            return
+            if not self._loaded_root_json:
+                self._load_json_dir(self.db_path)
+                self._loaded_root_json = True
 
         self._loaded_ecosystems.add(eco_key)
 

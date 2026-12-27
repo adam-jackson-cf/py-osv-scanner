@@ -1008,6 +1008,65 @@ def test_offline_osv_store_loose_json_dir_loads_once_without_duplicates(
     }
 
 
+def test_offline_osv_store_missing_ecosystem_does_not_block_subsequent_bundles(
+    tmp_path: Path,
+) -> None:
+    """Querying a missing ecosystem before npm/PyPI bundles must still load subsequent bundles."""
+    db_root = tmp_path / "eco-bundles"
+    (db_root / "PyPI").mkdir(parents=True)
+    (db_root / "npm").mkdir(parents=True)
+
+    pypi_advisory = {
+        "id": "PYSEC-2023-74",
+        "affected": [
+            {
+                "package": {"ecosystem": "PyPI", "name": "requests"},
+                "ranges": [
+                    {
+                        "type": "ECOSYSTEM",
+                        "events": [{"introduced": "2.0.0"}, {"fixed": "2.31.0"}],
+                    }
+                ],
+            }
+        ],
+    }
+    npm_advisory = {
+        "id": "GHSA-35jh-r3h4-6jhm",
+        "affected": [
+            {
+                "package": {"ecosystem": "npm", "name": "lodash"},
+                "ranges": [
+                    {
+                        "type": "SEMVER",
+                        "events": [{"introduced": "0"}, {"fixed": "4.17.21"}],
+                    }
+                ],
+            }
+        ],
+    }
+    with zipfile.ZipFile(db_root / "PyPI" / "all.zip", "w") as zf:
+        zf.writestr("PYSEC-2023-74.json", json.dumps(pypi_advisory))
+    with zipfile.ZipFile(db_root / "npm" / "all.zip", "w") as zf:
+        zf.writestr("GHSA-35jh-r3h4-6jhm.json", json.dumps(npm_advisory))
+
+    store = OfflineOsvStore(db_root)
+    result = store.query_packages(
+        [
+            # Missing ecosystem queried FIRST (no crates.io/all.zip or root JSONs)
+            ExtractedPackage(ecosystem="crates.io", name="serde", version="1.0.197"),
+            # Subsequent ecosystems MUST still load their respective all.zip bundles
+            ExtractedPackage(ecosystem="npm", name="lodash", version="4.17.20"),
+            ExtractedPackage(ecosystem="PyPI", name="requests", version="2.30.0"),
+        ]
+    )
+    assert store._loaded_all is False
+    assert store._loaded_root_json is True
+    assert {ident: [v["id"] for v in vulns] for ident, vulns in result.items()} == {
+        ("npm", "lodash", "4.17.20"): ["GHSA-35jh-r3h4-6jhm"],
+        ("PyPI", "requests", "2.30.0"): ["PYSEC-2023-74"],
+    }
+
+
 def test_osv_client_advisory_cache_isolated_by_api_base_url(tmp_path: Path) -> None:
     """Per-advisory cache files key by api_base_url so mirrors sharing cache_dir do not collide."""
 
