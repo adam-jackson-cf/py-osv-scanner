@@ -16,6 +16,9 @@ from py_osv_scanner.parsers import (
     is_supported_lockfile,
     parse_lockfile_spec,
 )
+from py_osv_scanner.parsers.java import index_repo_poms
+
+_PYTHON_LOCKFILE_NAMES = frozenset({"uv.lock", "poetry.lock", "pdm.lock", "Pipfile.lock"})
 
 DEFAULT_EXCLUDED_DIRS = frozenset(
     {
@@ -109,6 +112,9 @@ def scan_lockfiles(
     all_packages: list[ExtractedPackage] = []
     collected_warnings: list[str] = []
 
+    has_pom = any(file_path.name == "pom.xml" for _fmt, file_path in all_specs)
+    repo_poms = index_repo_poms(root) if (has_pom and root is not None) else None
+
     for fmt, file_path in all_specs:
         display_path = _format_source_path(file_path, root)
         with warnings.catch_warnings(record=True) as caught:
@@ -117,6 +123,8 @@ def scan_lockfiles(
                 file_path,
                 parser_format=fmt,
                 source_path=display_path,
+                scan_root=root,
+                _repo_poms=repo_poms,
             )
         for item_warn in caught:
             collected_warnings.append(str(item_warn.message))
@@ -126,6 +134,7 @@ def scan_lockfiles(
     if not all_packages:
         return ScanResult(results=(), warnings=tuple(collected_warnings))
 
+    owns_client = client is None and offline_db_path is None and not offline
     vuln_source = _resolve_source(
         client=client,
         offline=offline,
@@ -134,7 +143,11 @@ def scan_lockfiles(
         timeout_seconds=timeout_seconds,
         cache_dir=cache_dir,
     )
-    vulns_by_pkg = vuln_source.query_packages(all_packages)
+    try:
+        vulns_by_pkg = vuln_source.query_packages(all_packages)
+    finally:
+        if owns_client and isinstance(vuln_source, OsvClient):
+            vuln_source.close()
 
     source_results: list[SourceResult] = []
     for display_path, pkgs in extracted_by_source:
@@ -195,7 +208,25 @@ def discover_lockfiles(
             # Prefer go.mod over go.sum when both exist in the same directory
             if fname == "go.sum" and GO_MANIFEST_NAME in file_set:
                 continue
+            # Prefer lockfiles over unpinned manifests in the same directory
+            if fname == "Cargo.toml" and "Cargo.lock" in file_set:
+                continue
+            if fname == "pyproject.toml" and (_PYTHON_LOCKFILE_NAMES & file_set):
+                continue
             discovered.append(candidate)
+
+    # When .csproj files exist under a Directory.Packages.props directory,
+    # those .csproj files already resolve their CPM versions against it.
+    csproj_paths = [p for p in discovered if p.suffix.lower() == ".csproj"]
+    if csproj_paths:
+        filtered: list[Path] = []
+        for path in discovered:
+            if path.name == "Directory.Packages.props" and any(
+                cp.is_relative_to(path.parent) for cp in csproj_paths
+            ):
+                continue
+            filtered.append(path)
+        return filtered
     return discovered
 
 

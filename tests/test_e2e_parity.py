@@ -84,10 +84,49 @@ MOCK_RECORDS: dict[str, dict[str, Any]] = {
             }
         ],
     },
+    "GHSA-2xpw-w6gg-jr37": {
+        "id": "GHSA-2xpw-w6gg-jr37",
+        "aliases": ["CVE-2026-0001"],
+        "summary": "CVSS v4.0 scored advisory",
+        "severity": [
+            {
+                "type": "CVSS_V4",
+                "score": "CVSS:4.0/AV:N/AC:L/AT:P/PR:N/UI:N/VC:N/VI:N/VA:H/SC:N/SI:N/SA:H",
+            }
+        ],
+        "affected": [
+            {
+                "package": {"ecosystem": "PyPI", "name": "urllib3"},
+                "ranges": [
+                    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "2.2.2"}]}
+                ],
+            }
+        ],
+    },
+    "CVE-2013-0001": {
+        "id": "CVE-2013-0001",
+        "summary": "Legacy CVSS v2.0-only scored advisory",
+        "severity": [
+            {
+                "type": "CVSS_V2",
+                "score": "AV:N/AC:L/Au:N/C:P/I:P/A:P",
+            }
+        ],
+        "affected": [
+            {
+                "package": {"ecosystem": "PyPI", "name": "legacy-lib"},
+                "ranges": [
+                    {"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.0.1"}]}
+                ],
+            }
+        ],
+    },
 }
 
 MOCK_QUERY_MAP: dict[tuple[str, str, str], list[str]] = {
     ("PyPI", "jinja2", "2.10"): ["PYSEC-2019-217", "GHSA-462w-v97r-4m45"],
+    ("PyPI", "urllib3", "1.24.1"): ["GHSA-2xpw-w6gg-jr37"],
+    ("PyPI", "legacy-lib", "1.0.0"): ["CVE-2013-0001"],
     ("npm", "lodash", "4.17.20"): ["GHSA-35jh-r3h4-6jhm", "GHSA-unfixed-0001"],
     ("Go", "golang.org/x/net", "0.16.0"): ["GO-2023-2102"],
 }
@@ -204,3 +243,43 @@ def test_e2e_multi_ecosystem_scan_and_osv_json_parity(
     jinja_res = next(p for p in py_source.packages if p.package.name == "jinja2")
     assert jinja_res.groups[0].severity == "high"
     assert jinja_res.groups[0].fixed_versions == ("2.10.1",)
+
+
+def test_e2e_cvss4_and_cvss2_max_severity_parity(
+    tmp_path: Path,
+    realistic_mock_osv: str,
+) -> None:
+    (tmp_path / "requirements.txt").write_text(
+        "urllib3==1.24.1\nlegacy-lib==1.0.0\n",
+        encoding="utf-8",
+    )
+
+    scan_result = py_osv_scanner.scan_directory(tmp_path, api_base_url=realistic_mock_osv)
+    report = py_osv_scanner.to_osv_scanner_json(scan_result)
+
+    assert len(report["results"]) == 1
+    by_pkg = {
+        entry["package"]["name"]: entry
+        for entry in report["results"][0]["packages"]
+    }
+    assert by_pkg["urllib3"]["groups"] == [
+        {
+            "ids": ["GHSA-2xpw-w6gg-jr37"],
+            "aliases": ["CVE-2026-0001", "GHSA-2xpw-w6gg-jr37"],
+            "max_severity": "8.9",
+        }
+    ]
+    assert by_pkg["legacy-lib"]["groups"] == [
+        {
+            "ids": ["CVE-2013-0001"],
+            "aliases": ["CVE-2013-0001"],
+            "max_severity": "7.5",
+        }
+    ]
+
+    # Verify structured AdvisoryGroup fields match
+    pkg_results = {p.package.name: p for p in scan_result.results[0].packages}
+    assert pkg_results["urllib3"].groups[0].cvss_score == 8.9
+    assert pkg_results["urllib3"].groups[0].severity == "high"
+    assert pkg_results["legacy-lib"].groups[0].cvss_score == 7.5
+    assert pkg_results["legacy-lib"].groups[0].severity == "high"

@@ -6,10 +6,12 @@ import json
 import os
 import shutil
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 DEFAULT_ORACLE_PATH = "/Users/adamjackson/.local/share/mise/shims/osv-scanner"
+_DEV_DEPENDENCY_GROUPS = frozenset({"dev", "test"})
 
 
 def find_osv_scanner() -> str | None:
@@ -25,13 +27,14 @@ def find_osv_scanner() -> str | None:
     return None
 
 
-def oracle_extract_tuples(
+def oracle_extract_records(
     target: Path,
     *,
     mode: str = "lockfile",
     lockfile_spec: str | None = None,
-) -> set[tuple[str, str, str]]:
-    """Run real osv-scanner offline and return extracted (ecosystem, name, version) tuples."""
+    plugins: Sequence[str] | None = None,
+) -> set[tuple[str, str, str, bool]]:
+    """Run real osv-scanner offline and return (ecosystem, name, version, is_dev) tuples."""
     binary = find_osv_scanner()
     if binary is None:
         raise RuntimeError("osv-scanner binary not found for differential parity oracle")
@@ -48,10 +51,13 @@ def oracle_extract_tuples(
         "--verbosity",
         "error",
     ]
+    if plugins:
+        for plugin in plugins:
+            cmd.extend(["--x-plugins", plugin])
     if mode == "lockfile":
         cmd.extend(["--lockfile", lockfile_spec or str(target)])
     else:
-        cmd.append(str(target))
+        cmd.extend(["-r", str(target)])
 
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
     if not proc.stdout.strip():
@@ -59,16 +65,39 @@ def oracle_extract_tuples(
             f"osv-scanner returned empty stdout (rc={proc.returncode}): {proc.stderr.strip()}"
         )
     payload: dict[str, Any] = json.loads(proc.stdout)
-    tuples: set[tuple[str, str, str]] = set()
+    records: set[tuple[str, str, str, bool]] = set()
     for result in payload.get("results", []) or []:
         for pkg_entry in result.get("packages", []) or []:
             pkg = pkg_entry.get("package", {}) or {}
             eco = str(pkg.get("ecosystem") or "")
             name = str(pkg.get("name") or "")
             ver = str(pkg.get("version") or "")
+            dep_groups = pkg_entry.get("dependency_groups") or []
+            is_dev = isinstance(dep_groups, list) and any(
+                str(g).lower() in _DEV_DEPENDENCY_GROUPS for g in dep_groups
+            )
             if eco and name:
-                tuples.add((eco, name, ver))
-    return tuples
+                records.add((eco, name, ver, is_dev))
+    return records
+
+
+def oracle_extract_tuples(
+    target: Path,
+    *,
+    mode: str = "lockfile",
+    lockfile_spec: str | None = None,
+    plugins: Sequence[str] | None = None,
+) -> set[tuple[str, str, str]]:
+    """Run real osv-scanner offline and return extracted (ecosystem, name, version) tuples."""
+    return {
+        (eco, name, ver)
+        for eco, name, ver, _is_dev in oracle_extract_records(
+            target,
+            mode=mode,
+            lockfile_spec=lockfile_spec,
+            plugins=plugins,
+        )
+    }
 
 
 def oracle_scan_live(
@@ -96,7 +125,7 @@ def oracle_scan_live(
     if mode == "lockfile":
         cmd.extend(["--lockfile", lockfile_spec or str(target)])
     else:
-        cmd.append(str(target))
+        cmd.extend(["-r", str(target)])
 
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
     if proc.returncode not in (0, 1) or not proc.stdout.strip():

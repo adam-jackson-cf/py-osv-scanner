@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
+import time
 import zipfile
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +18,7 @@ from py_osv_scanner.client import (
     OfflineOsvStore,
     OsvClient,
     OsvClientError,
+    _should_bypass_proxy,
     resolve_api_base_url,
     validate_api_base_url,
 )
@@ -171,9 +174,253 @@ def test_osv_client_blocks_cross_host_redirect(
 ) -> None:
     base_url, state = mock_osv_server
     state.redirect_to = "https://evil.example.com/v1/querybatch"
-    client = OsvClient(api_base_url=base_url, max_retries=0)
-    with pytest.raises(OsvClientError, match="Blocked cross-host redirect"):
-        client.query_packages([ExtractedPackage(ecosystem="PyPI", name="requests", version="2.31.0")])
+    with (
+        OsvClient(api_base_url=base_url, max_retries=0) as client,
+        pytest.raises(OsvClientError, match="Blocked cross-host redirect"),
+    ):
+        client.query_packages(
+            [ExtractedPackage(ecosystem="PyPI", name="requests", version="2.31.0")]
+        )
+
+
+def test_osv_client_keep_alive_connection_reuse() -> None:
+    accepted_sockets = 0
+    handled_requests = 0
+
+    class KeepAliveHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+        def do_POST(self) -> None:
+            nonlocal handled_requests
+            handled_requests += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps({"results": [{"vulns": [{"id": "GHSA-ka-1"}]}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self) -> None:
+            nonlocal handled_requests
+            handled_requests += 1
+            body = json.dumps({"id": "GHSA-ka-1", "summary": "Keep-alive test"}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+
+    class CountingServer(ThreadingHTTPServer):
+        def get_request(self) -> tuple[Any, Any]:
+            nonlocal accepted_sockets
+            accepted_sockets += 1
+            return super().get_request()
+
+    server = CountingServer(("127.0.0.1", 0), KeepAliveHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with OsvClient(
+            api_base_url=f"http://127.0.0.1:{port}",
+            max_workers=1,
+            max_retries=0,
+        ) as client:
+            pkg = ExtractedPackage(ecosystem="PyPI", name="requests", version="2.30.0")
+            first = client.query_packages([pkg])
+            second = client.query_packages([pkg])
+            assert first[pkg.identity][0]["id"] == "GHSA-ka-1"
+            assert second[pkg.identity][0]["id"] == "GHSA-ka-1"
+        # 4 sequential HTTP requests (2 POST + 2 GET) over a single reused TCP connection
+        assert handled_requests == 4
+        assert accepted_sockets == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.parametrize("redirect_code", [301, 302])
+def test_osv_client_does_not_resend_post_on_301_302_and_blocks_downgrade(
+    redirect_code: int,
+) -> None:
+    seen_methods: list[tuple[str, str, int]] = []
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            seen_methods.append(("POST", self.path, length))
+            if self.path == "/v1/querybatch":
+                self.send_response(redirect_code)
+                self.send_header("Location", "/v1/redirected")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(500)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_GET(self) -> None:
+            seen_methods.append(("GET", self.path, int(self.headers.get("Content-Length", "0"))))
+            body = json.dumps({"results": [{}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with OsvClient(api_base_url=f"http://127.0.0.1:{port}", max_retries=0) as client:
+            res = client.query_packages(
+                [ExtractedPackage(ecosystem="PyPI", name="requests", version="2.31.0")]
+            )
+            assert res == {}
+        assert seen_methods == [
+            ("POST", "/v1/querybatch", seen_methods[0][2]),
+            ("GET", "/v1/redirected", 0),
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    # Scheme downgrade (https -> http) must be rejected even on same host
+    from py_osv_scanner.client import _validate_redirect_target
+
+    with pytest.raises(OsvClientError, match="Blocked redirect to insecure URL"):
+        _validate_redirect_target(
+            "http://api.osv.dev/v1/querybatch",
+            expected_scheme="https",
+            expected_host="api.osv.dev",
+        )
+
+
+def test_osv_client_proxy_and_no_proxy(
+    mock_osv_server: tuple[str, _MockOsvState],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target_url, state = mock_osv_server
+    proxy_hits: list[str] = []
+
+    class ProxyHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+        def do_POST(self) -> None:
+            proxy_hits.append(self.path)
+            length = int(self.headers.get("Content-Length", "0"))
+            _ = self.rfile.read(length)
+            body = json.dumps({"results": [{}]}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    proxy_server = ThreadingHTTPServer(("127.0.0.1", 0), ProxyHandler)
+    proxy_port = proxy_server.server_address[1]
+    proxy_thread = threading.Thread(target=proxy_server.serve_forever, daemon=True)
+    proxy_thread.start()
+    try:
+        for var in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"):
+            monkeypatch.delenv(var, raising=False)
+
+        # Proxy configured without NO_PROXY -> traffic routes through proxy
+        monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy_port}")
+        pkg = ExtractedPackage(ecosystem="PyPI", name="requests", version="2.31.0")
+        with OsvClient(api_base_url=target_url, max_retries=0) as client:
+            assert client.query_packages([pkg]) == {}
+        assert len(proxy_hits) == 1
+        assert state.batch_calls == []
+
+        # NO_PROXY matching target host -> bypasses proxy and hits direct target
+        monkeypatch.setenv("NO_PROXY", "127.0.0.1,example.com")
+        with OsvClient(api_base_url=target_url, max_retries=0) as client:
+            assert client.query_packages([pkg]) == {}
+        assert len(proxy_hits) == 1
+        assert len(state.batch_calls) == 1
+
+        # Verify NO_PROXY domain suffix, port, CIDR, and wildcard semantics
+        monkeypatch.setenv("NO_PROXY", ".internal.corp,10.0.0.0/8,api.example.com:8443")
+        assert _should_bypass_proxy("osv.internal.corp", 443)
+        assert _should_bypass_proxy("internal.corp", 443)
+        assert not _should_bypass_proxy("evilinternal.corp", 443)
+        assert _should_bypass_proxy("10.12.34.56", 443)
+        assert _should_bypass_proxy("api.example.com", 8443)
+        assert not _should_bypass_proxy("api.example.com", 443)
+    finally:
+        proxy_server.shutdown()
+        proxy_server.server_close()
+
+
+def test_osv_client_concurrent_atomic_cache_and_querybatch_ttl(
+    mock_osv_server: tuple[str, _MockOsvState],
+    tmp_path: Path,
+) -> None:
+    base_url, state = mock_osv_server
+    vuln_ids = [f"GHSA-conc-{i:02d}" for i in range(24)]
+    for vid in vuln_ids:
+        state.records[vid] = {"id": vid, "summary": f"Summary for {vid}"}
+    state.vulns_by_pkg[("PyPI", "alpha", "1.0.0")] = vuln_ids[:12]
+    state.vulns_by_pkg[("PyPI", "beta", "2.0.0")] = vuln_ids[12:]
+
+    cache_dir = tmp_path / "atomic-cache"
+    pkgs = [
+        ExtractedPackage(ecosystem="PyPI", name="beta", version="2.0.0"),
+        ExtractedPackage(ecosystem="PyPI", name="alpha", version="1.0.0"),
+    ]
+    with OsvClient(
+        api_base_url=base_url,
+        max_workers=8,
+        cache_dir=cache_dir,
+        cache_ttl_seconds=3600.0,
+    ) as client:
+        first = client.query_packages(pkgs)
+        assert len(first[("PyPI", "alpha", "1.0.0")]) == 12
+        assert len(first[("PyPI", "beta", "2.0.0")]) == 12
+        assert len(state.batch_calls) == 1
+        assert len(state.vuln_calls) == 24
+
+        # Atomic cache writes must leave zero stray .tmp files and valid JSON everywhere
+        tmp_leftovers = list(cache_dir.glob("*.tmp"))
+        assert tmp_leftovers == []
+        batch_files = list(cache_dir.glob("batch-*.json"))
+        assert len(batch_files) == 1
+        for cache_file in cache_dir.glob("*.json"):
+            parsed = json.loads(cache_file.read_text(encoding="utf-8"))
+            assert isinstance(parsed, dict)
+
+        # Same package set in reversed order hits /v1/querybatch cache -> 0 POST & 0 GET
+        state.batch_calls.clear()
+        state.vuln_calls.clear()
+        second = client.query_packages(list(reversed(pkgs)))
+        assert state.batch_calls == []
+        assert state.vuln_calls == []
+        assert len(second[("PyPI", "alpha", "1.0.0")]) == 12
+
+        # Expire batch cache mtime -> triggers fresh POST while hydrated vulns stay cached
+        past = time.time() - 7200.0
+        for bf in batch_files:
+            os.utime(bf, (past, past))
+        third = client.query_packages(pkgs)
+        assert len(state.batch_calls) == 1
+        assert state.vuln_calls == []
+        assert len(third[("PyPI", "beta", "2.0.0")]) == 12
 
 
 def test_version_comparison_ecosystems() -> None:

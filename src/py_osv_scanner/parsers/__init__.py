@@ -8,9 +8,17 @@ from collections.abc import Callable
 from pathlib import Path
 
 from py_osv_scanner.models import ExtractedPackage
-from py_osv_scanner.parsers.dotnet import parse_packages_lock_json
+from py_osv_scanner.parsers.dotnet import (
+    parse_csproj,
+    parse_directory_packages_props,
+    parse_packages_lock_json,
+)
 from py_osv_scanner.parsers.go import parse_go_mod, parse_go_sum
-from py_osv_scanner.parsers.java import parse_gradle_lockfile, parse_pom_xml
+from py_osv_scanner.parsers.java import (
+    parse_gradle_lockfile,
+    parse_gradle_version_catalog,
+    parse_pom_xml,
+)
 from py_osv_scanner.parsers.javascript import (
     parse_bun_lock,
     parse_package_lock_json,
@@ -22,11 +30,12 @@ from py_osv_scanner.parsers.python import (
     parse_pdm_lock,
     parse_pipfile_lock,
     parse_poetry_lock,
+    parse_pyproject_toml,
     parse_requirements_txt,
     parse_uv_lock,
 )
 from py_osv_scanner.parsers.ruby import parse_gemfile_lock
-from py_osv_scanner.parsers.rust import parse_cargo_lock
+from py_osv_scanner.parsers.rust import parse_cargo_lock, parse_cargo_toml
 from py_osv_scanner.parsers.tier2 import (
     parse_conan_lock,
     parse_mix_lock,
@@ -37,6 +46,8 @@ from py_osv_scanner.parsers.tier2 import (
 ParserFn = Callable[[str, str], list[ExtractedPackage]]
 
 REQUIREMENTS_PATTERN = "requirements*.txt"
+CSPROJ_PATTERN = "*.csproj"
+GRADLE_CATALOG_PATTERN = "*.versions.toml"
 GO_MANIFEST_NAME = "go.mod"
 
 _EXACT_PARSERS: dict[str, ParserFn] = {
@@ -46,6 +57,7 @@ _EXACT_PARSERS: dict[str, ParserFn] = {
     "pdm.lock": parse_pdm_lock,
     "Pipfile.lock": parse_pipfile_lock,
     "requirements.txt": parse_requirements_txt,
+    "pyproject.toml": parse_pyproject_toml,
     # Tier 1 — JavaScript / TypeScript
     "package-lock.json": parse_package_lock_json,
     "yarn.lock": parse_yarn_lock,
@@ -53,13 +65,16 @@ _EXACT_PARSERS: dict[str, ParserFn] = {
     "bun.lock": parse_bun_lock,
     # Tier 1 — Rust
     "Cargo.lock": parse_cargo_lock,
+    "Cargo.toml": parse_cargo_toml,
     # Tier 1 — Go
     "go.mod": parse_go_mod,
     "go.sum": parse_go_sum,
-    # Tier 1 — Java
+    # Tier 1 — Java / Gradle
     "pom.xml": parse_pom_xml,
+    "libs.versions.toml": parse_gradle_version_catalog,
     # Tier 1 — .NET
     "packages.lock.json": parse_packages_lock_json,
+    "Directory.Packages.props": parse_directory_packages_props,
     # Tier 1 — Ruby
     "Gemfile.lock": parse_gemfile_lock,
     # Tier 1 — PHP
@@ -73,6 +88,11 @@ _EXACT_PARSERS: dict[str, ParserFn] = {
     "renv.lock": parse_renv_lock,
 }
 
+_FORMAT_ALIASES: dict[str, ParserFn] = {
+    "csproj": parse_csproj,
+    ".csproj": parse_csproj,
+}
+
 LOCKFILE_NAMES: frozenset[str] = frozenset(_EXACT_PARSERS) | {"bun.lockb"}
 
 
@@ -83,7 +103,13 @@ class UnsupportedLockfileError(ValueError):
 def is_supported_lockfile(path: str | Path) -> bool:
     """Return True if the filename matches a supported lockfile or manifest."""
     name = Path(path).name
-    return name in LOCKFILE_NAMES or fnmatch.fnmatchcase(name, REQUIREMENTS_PATTERN)
+    if name in LOCKFILE_NAMES:
+        return True
+    if fnmatch.fnmatchcase(name, REQUIREMENTS_PATTERN):
+        return True
+    if name.lower().endswith(".csproj"):
+        return True
+    return fnmatch.fnmatchcase(name, GRADLE_CATALOG_PATTERN)
 
 
 def get_parser(filename_or_format: str) -> ParserFn | None:
@@ -91,8 +117,14 @@ def get_parser(filename_or_format: str) -> ParserFn | None:
     base = Path(filename_or_format).name
     if base in _EXACT_PARSERS:
         return _EXACT_PARSERS[base]
+    if base.lower() in _FORMAT_ALIASES:
+        return _FORMAT_ALIASES[base.lower()]
     if fnmatch.fnmatchcase(base, REQUIREMENTS_PATTERN):
         return parse_requirements_txt
+    if base.lower().endswith(".csproj"):
+        return parse_csproj
+    if fnmatch.fnmatchcase(base, GRADLE_CATALOG_PATTERN):
+        return parse_gradle_version_catalog
     return None
 
 
@@ -101,7 +133,11 @@ def parse_lockfile_spec(spec: str) -> tuple[str | None, str]:
     if ":" in spec:
         prefix, rest = spec.split(":", 1)
         # Avoid splitting Windows drive letters like C:\...
-        if len(prefix) > 1 and (prefix in _EXACT_PARSERS or prefix == "bun.lockb"):
+        if len(prefix) > 1 and (
+            prefix in _EXACT_PARSERS
+            or prefix.lower() in _FORMAT_ALIASES
+            or prefix == "bun.lockb"
+        ):
             return prefix, rest
     return None, spec
 
@@ -112,6 +148,8 @@ def extract_packages(
     parser_format: str | None = None,
     content: str | None = None,
     source_path: str | None = None,
+    scan_root: str | Path | None = None,
+    _repo_poms: dict[str, Path] | None = None,
 ) -> list[ExtractedPackage]:
     """Extract canonical dependencies from a lockfile or manifest offline.
 
@@ -145,17 +183,44 @@ def extract_packages(
         if content is not None
         else file_path.read_text(encoding="utf-8", errors="replace")
     )
+    base_dir = file_path.parent if content is None else None
+    resolved_scan_root = Path(scan_root).resolve(strict=False) if scan_root is not None else None
+
     if parser is parse_requirements_txt:
         return parse_requirements_txt(
             text,
             source_path=display_path,
-            base_dir=file_path.parent if content is None else None,
+            base_dir=base_dir,
+        )
+    if parser is parse_pom_xml:
+        return parse_pom_xml(
+            text,
+            source_path=display_path,
+            base_dir=base_dir,
+            scan_root=resolved_scan_root,
+            repo_poms=_repo_poms,
+        )
+    if parser is parse_csproj:
+        return parse_csproj(
+            text,
+            source_path=display_path,
+            base_dir=base_dir,
+            scan_root=resolved_scan_root,
+        )
+    if parser is parse_cargo_toml:
+        return parse_cargo_toml(
+            text,
+            source_path=display_path,
+            base_dir=base_dir,
+            scan_root=resolved_scan_root,
         )
     return parser(text, display_path)
 
 
 __all__ = [
+    "CSPROJ_PATTERN",
     "GO_MANIFEST_NAME",
+    "GRADLE_CATALOG_PATTERN",
     "LOCKFILE_NAMES",
     "REQUIREMENTS_PATTERN",
     "UnsupportedLockfileError",

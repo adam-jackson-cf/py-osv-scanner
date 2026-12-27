@@ -9,7 +9,8 @@ from pathlib import Path
 import pytest
 
 from py_osv_scanner.parsers import extract_packages
-from tests.oracle import oracle_extract_tuples
+from py_osv_scanner.scanner import discover_lockfiles
+from tests.oracle import oracle_extract_records, oracle_extract_tuples
 
 FIXTURE_CASES: list[tuple[str, dict[str, str], str, str | None]] = [
     (
@@ -65,6 +66,7 @@ python-versions = ">=3.8"
 name = "My_Pkg.Name"
 version = "1.2.3"
 category = "dev"
+groups = ["dev"]
 
 [[package]]
 name = "local-pkg"
@@ -566,16 +568,580 @@ def test_tier1_extraction_parity_against_osv_scanner(
 
     spec = spec_template.format(file=str(primary_file)) if spec_template else None
     oracle_target = tmp_path if mode == "dir" else primary_file
-    expected = oracle_extract_tuples(oracle_target, mode=mode, lockfile_spec=spec)
+    expected = oracle_extract_records(oracle_target, mode=mode, lockfile_spec=spec)
 
     py_osv_scanner_input: str | Path = spec if spec else primary_file
-    actual = {pkg.identity for pkg in extract_packages(py_osv_scanner_input)}
+    actual = {
+        (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+        for pkg in extract_packages(py_osv_scanner_input)
+    }
 
     missing = expected - actual
     spurious = actual - expected
     assert not missing and not spurious, (
         f"Parity mismatch for {case_name}:\n  missing={sorted(missing)}\n  spurious={sorted(spurious)}"
     )
+
+
+DIR_MODE_ORACLE_CASES: list[tuple[str, dict[str, str], tuple[str, ...]]] = [
+    (
+        "maven_multimodule_parent_and_props_dir",
+        {
+            "pom.xml": """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>parent</artifactId>
+  <version>2.0.0</version>
+  <packaging>pom</packaging>
+  <properties>
+    <base.ver>5.3.30</base.ver>
+    <spring.ver>${base.ver}</spring.ver>
+  </properties>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>org.springframework</groupId>
+        <artifactId>spring-core</artifactId>
+        <version>${spring.ver}</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>2.0.12</version>
+    </dependency>
+  </dependencies>
+</project>
+""",
+            "child/pom.xml": """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>com.example</groupId>
+    <artifactId>parent</artifactId>
+    <version>2.0.0</version>
+    <relativePath>../pom.xml</relativePath>
+  </parent>
+  <artifactId>child</artifactId>
+  <dependencies>
+    <dependency>
+      <groupId>org.springframework</groupId>
+      <artifactId>spring-core</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>org.mockito</groupId>
+      <artifactId>mockito-core</artifactId>
+      <version>5.11.0</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+</project>
+""",
+        },
+        (),
+    ),
+    (
+        "dotnet_csproj_and_directory_packages_props_dir",
+        {
+            "Directory.Packages.props": """<Project>
+  <ItemGroup>
+    <PackageReference Include="Serilog" Version="3.1.1" />
+  </ItemGroup>
+</Project>
+""",
+            "src/App/App.csproj": """<Project Sdk="Microsoft.NET.Sdk">
+  <ItemGroup>
+    <PackageReference Include="Newtonsoft.Json" Version="13.0.3" />
+    <PackageReference Include="xunit" Version="2.7.0" />
+  </ItemGroup>
+</Project>
+""",
+        },
+        (),
+    ),
+    (
+        "gradle_libs_versions_toml_dir",
+        {
+            "gradle/libs.versions.toml": """[versions]
+spring = "5.3.30"
+jackson = "2.17.0"
+
+[libraries]
+spring-core = { group = "org.springframework", name = "spring-core", version.ref = "spring" }
+jackson-databind = { module = "com.fasterxml.jackson.core:jackson-databind", version.ref = "jackson" }
+slf4j = "org.slf4j:slf4j-api:2.0.12"
+commons = { group = "org.apache.commons", name = "commons-lang3", version = "3.14.0" }
+no-ver = { module = "com.example:nover" }
+
+[plugins]
+kotlin = { id = "org.jetbrains.kotlin.jvm", version = "1.9.23" }
+""",
+        },
+        ("java/gradleversioncatalog",),
+    ),
+    (
+        "cargo_toml_dir",
+        {
+            "Cargo.toml": """[dependencies]
+serde = "1.0.197"
+tokio = { version = "1.37.0", features = ["full"] }
+""",
+        },
+        ("rust/cargotoml",),
+    ),
+]
+
+
+@pytest.mark.oracle
+@pytest.mark.parametrize(
+    ("case_name", "files", "plugins"),
+    DIR_MODE_ORACLE_CASES,
+    ids=[case[0] for case in DIR_MODE_ORACLE_CASES],
+)
+def test_directory_mode_extraction_parity_against_osv_scanner(
+    tmp_path: Path,
+    require_oracle: str,
+    case_name: str,
+    files: dict[str, str],
+    plugins: tuple[str, ...],
+) -> None:
+    _ = (require_oracle, case_name)
+    for rel, content in files.items():
+        path = tmp_path / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    expected = oracle_extract_records(
+        tmp_path,
+        mode="dir",
+        plugins=plugins or None,
+    )
+    actual: set[tuple[str, str, str, bool]] = set()
+    for discovered in discover_lockfiles(tmp_path):
+        for pkg in extract_packages(discovered, scan_root=tmp_path):
+            actual.add((pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev))
+
+    missing = expected - actual
+    spurious = actual - expected
+    assert not missing and not spurious, (
+        f"Directory-mode parity mismatch for {case_name}:\n"
+        f"  missing={sorted(missing)}\n  spurious={sorted(spurious)}"
+    )
+
+
+def test_maven_multimodule_imported_bom_and_parent_props(tmp_path: Path) -> None:
+    (tmp_path / "pom.xml").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>parent</artifactId>
+  <version>2.0.0</version>
+  <packaging>pom</packaging>
+  <properties>
+    <bom.ver>1.0.0</bom.ver>
+    <base.guava>33.1.0-jre</base.guava>
+    <guava.ver>${base.guava}</guava.ver>
+  </properties>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>com.example</groupId>
+        <artifactId>my-bom</artifactId>
+        <version>${bom.ver}</version>
+        <type>pom</type>
+        <scope>import</scope>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "bom").mkdir()
+    (tmp_path / "bom" / "pom.xml").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>my-bom</artifactId>
+  <version>1.0.0</version>
+  <packaging>pom</packaging>
+  <properties>
+    <jackson.major>2.17</jackson.major>
+    <jackson.ver>${jackson.major}.0</jackson.ver>
+  </properties>
+  <dependencyManagement>
+    <dependencies>
+      <dependency>
+        <groupId>com.fasterxml.jackson.core</groupId>
+        <artifactId>jackson-databind</artifactId>
+        <version>${jackson.ver}</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+</project>
+""",
+        encoding="utf-8",
+    )
+    (tmp_path / "child").mkdir()
+    (tmp_path / "child" / "pom.xml").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>com.example</groupId>
+    <artifactId>parent</artifactId>
+    <version>2.0.0</version>
+    <relativePath>../pom.xml</relativePath>
+  </parent>
+  <artifactId>child</artifactId>
+  <dependencies>
+    <dependency>
+      <groupId>com.fasterxml.jackson.core</groupId>
+      <artifactId>jackson-databind</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.google.guava</groupId>
+      <artifactId>guava</artifactId>
+      <version>${guava.ver}</version>
+    </dependency>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>5.10.2</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+</project>
+""",
+        encoding="utf-8",
+    )
+
+    pkgs = extract_packages(tmp_path / "child" / "pom.xml", scan_root=tmp_path)
+    records = {(p.ecosystem, p.name, p.version, p.is_dev) for p in pkgs}
+    assert records == {
+        ("Maven", "com.fasterxml.jackson.core:jackson-databind", "2.17.0", False),
+        ("Maven", "com.google.guava:guava", "33.1.0-jre", False),
+        ("Maven", "org.junit.jupiter:junit-jupiter", "5.10.2", True),
+    }
+
+
+def test_dotnet_csproj_ancestor_cpm_props_override_and_version_element(tmp_path: Path) -> None:
+    (tmp_path / "Directory.Packages.props").write_text(
+        """<Project>
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <SerilogBase>3.1</SerilogBase>
+    <SerilogVer>$(SerilogBase).1</SerilogVer>
+    <NewtonsoftVer>13.0.3</NewtonsoftVer>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageVersion Include="Serilog" Version="$(SerilogVer)" />
+    <PackageVersion Include="Newtonsoft.Json" Version="$(NewtonsoftVer)" />
+    <PackageVersion Include="UnusedPkg" Version="1.0.0" />
+    <GlobalPackageReference Include="StyleCop.Analyzers" Version="1.1.118" />
+  </ItemGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+    app_dir = tmp_path / "src" / "App"
+    app_dir.mkdir(parents=True)
+    csproj = app_dir / "App.csproj"
+    csproj.write_text(
+        """<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <LocalVer>8.0.4</LocalVer>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="serilog" />
+    <PackageReference Include="Newtonsoft.Json" VersionOverride="13.0.1" />
+    <PackageReference Include="System.Text.Json">
+      <Version>$(LocalVer)</Version>
+    </PackageReference>
+    <PackageReference Include="UnresolvedPkg" Version="$(MissingProp)" />
+  </ItemGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+
+    discovered = discover_lockfiles(tmp_path)
+    assert discovered == [csproj.resolve()]
+
+    pkgs = extract_packages(csproj, scan_root=tmp_path)
+    assert {(p.ecosystem, p.name, p.version) for p in pkgs} == {
+        ("NuGet", "serilog", "3.1.1"),
+        ("NuGet", "Newtonsoft.Json", "13.0.1"),
+        ("NuGet", "System.Text.Json", "8.0.4"),
+        ("NuGet", "StyleCop.Analyzers", "1.1.118"),
+    }
+
+    # Standalone Directory.Packages.props without any .csproj under it is also supported
+    standalone_dir = tmp_path / "cpm_only"
+    standalone_dir.mkdir()
+    props_only = standalone_dir / "Directory.Packages.props"
+    props_only.write_text(
+        """<Project>
+  <PropertyGroup><Ver>4.2.0</Ver></PropertyGroup>
+  <ItemGroup>
+    <PackageVersion Include="NLog" Version="$(Ver)" />
+  </ItemGroup>
+</Project>
+""",
+        encoding="utf-8",
+    )
+    assert discover_lockfiles(standalone_dir) == [props_only.resolve()]
+    standalone_pkgs = extract_packages(props_only)
+    assert [(p.ecosystem, p.name, p.version) for p in standalone_pkgs] == [
+        ("NuGet", "NLog", "4.2.0")
+    ]
+
+
+def test_gradle_version_catalog_rich_versions_and_custom_filename(tmp_path: Path) -> None:
+    catalog = tmp_path / "gradle" / "custom.versions.toml"
+    catalog.parent.mkdir(parents=True)
+    catalog.write_text(
+        """[versions]
+jackson = { strictly = "2.17.0" }
+guava = { require = "33.1.0-jre" }
+junit = { prefer = "5.10.2" }
+
+[libraries]
+jackson = { module = "com.fasterxml.jackson.core:jackson-databind", version.ref = "jackson" }
+guava = { group = "com.google.guava", name = "guava", version.ref = "guava" }
+junit = { module = "org.junit.jupiter:junit-jupiter", version.ref = "junit" }
+""",
+        encoding="utf-8",
+    )
+    assert discover_lockfiles(tmp_path) == [catalog.resolve()]
+    pkgs = extract_packages(catalog)
+    assert {(p.ecosystem, p.name, p.version) for p in pkgs} == {
+        ("Maven", "com.fasterxml.jackson.core:jackson-databind", "2.17.0"),
+        ("Maven", "com.google.guava:guava", "33.1.0-jre"),
+        ("Maven", "org.junit.jupiter:junit-jupiter", "5.10.2"),
+    }
+
+
+def test_cargo_toml_workspace_dev_build_and_lockfile_precedence(tmp_path: Path) -> None:
+    root_toml = tmp_path / "Cargo.toml"
+    root_toml.write_text(
+        """[workspace]
+members = ["crates/app"]
+
+[workspace.dependencies]
+anyhow = "^1.0.81"
+my-http = { package = "reqwest", version = "=0.12.2" }
+""",
+        encoding="utf-8",
+    )
+    member_dir = tmp_path / "crates" / "app"
+    member_dir.mkdir(parents=True)
+    member_toml = member_dir / "Cargo.toml"
+    member_toml.write_text(
+        """[package]
+name = "app"
+version = "0.1.0"
+
+[dependencies]
+anyhow = { workspace = true }
+my-http = { workspace = true }
+serde = "~1.0.197"
+range-crate = ">=1.0, <2.0"
+local-crate = { path = "../local" }
+
+[dev-dependencies]
+criterion = "0.5.1"
+
+[build-dependencies]
+cc = "1.0.90"
+""",
+        encoding="utf-8",
+    )
+
+    member_pkgs = extract_packages(member_toml, scan_root=tmp_path)
+    assert {(p.ecosystem, p.name, p.version, p.is_dev) for p in member_pkgs} == {
+        ("crates.io", "anyhow", "1.0.81", False),
+        ("crates.io", "reqwest", "0.12.2", False),
+        ("crates.io", "serde", "1.0.197", False),
+        ("crates.io", "criterion", "0.5.1", True),
+        ("crates.io", "cc", "1.0.90", True),
+    }
+
+    # When Cargo.lock coexists in the same directory, discover_lockfiles prefers Cargo.lock
+    lock_file = member_dir / "Cargo.lock"
+    lock_file.write_text('version = 3\n[[package]]\nname = "serde"\nversion = "1.0.197"\n', encoding="utf-8")
+    discovered_names = {p.relative_to(tmp_path.resolve()).as_posix() for p in discover_lockfiles(tmp_path)}
+    assert "crates/app/Cargo.lock" in discovered_names
+    assert "crates/app/Cargo.toml" not in discovered_names
+
+
+def test_pyproject_toml_pep621_and_poetry_and_lockfile_precedence(tmp_path: Path) -> None:
+    pep_dir = tmp_path / "pep"
+    pep_dir.mkdir()
+    pep_toml = pep_dir / "pyproject.toml"
+    pep_toml.write_text(
+        """[project]
+name = "demo"
+version = "0.1.0"
+dependencies = [
+    "Requests==2.31.0",
+    "flask>=3.0.0 ; python_version >= '3.10'",
+    "urllib3>=1.26,<2.0",
+    "pydantic~=2.6.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==8.3.0"]
+aws = ["boto3==1.34.0"]
+
+[dependency-groups]
+test = ["coverage==7.5.0", { include-group = "dev" }]
+""",
+        encoding="utf-8",
+    )
+    pep_pkgs = extract_packages(pep_toml)
+    assert {(p.ecosystem, p.name, p.version, p.is_dev) for p in pep_pkgs} == {
+        ("PyPI", "requests", "2.31.0", False),
+        ("PyPI", "flask", "3.0.0", False),
+        ("PyPI", "urllib3", "", False),
+        ("PyPI", "pydantic", "2.6.0", False),
+        ("PyPI", "boto3", "1.34.0", False),
+        ("PyPI", "pytest", "8.3.0", True),
+        ("PyPI", "coverage", "7.5.0", True),
+    }
+
+    poetry_dir = tmp_path / "poetry"
+    poetry_dir.mkdir()
+    poetry_toml = poetry_dir / "pyproject.toml"
+    poetry_toml.write_text(
+        """[tool.poetry]
+name = "poetry-demo"
+version = "0.1.0"
+
+[tool.poetry.dependencies]
+python = "^3.12"
+Requests = "^2.31.0"
+flask = { version = "==3.0.0", extras = ["async"] }
+local = { path = "../local" }
+
+[tool.poetry.dev-dependencies]
+black = "24.3.0"
+
+[tool.poetry.group.dev.dependencies]
+pytest = "^8.3.0"
+
+[tool.poetry.group.main.dependencies]
+httpx = "~0.27.0"
+""",
+        encoding="utf-8",
+    )
+    poetry_pkgs = extract_packages(poetry_toml)
+    assert {(p.ecosystem, p.name, p.version, p.is_dev) for p in poetry_pkgs} == {
+        ("PyPI", "requests", "2.31.0", False),
+        ("PyPI", "flask", "3.0.0", False),
+        ("PyPI", "httpx", "0.27.0", False),
+        ("PyPI", "black", "24.3.0", True),
+        ("PyPI", "pytest", "8.3.0", True),
+    }
+
+    # Lockfile in same dir takes precedence over pyproject.toml during discovery
+    (pep_dir / "uv.lock").write_text('version = 1\n[[package]]\nname = "requests"\nversion = "2.31.0"\n', encoding="utf-8")
+    discovered = {p.relative_to(tmp_path.resolve()).as_posix() for p in discover_lockfiles(tmp_path)}
+    assert discovered == {"pep/uv.lock", "poetry/pyproject.toml"}
+
+
+@pytest.mark.oracle
+def test_pyproject_toml_oracle_discovery_parity(
+    tmp_path: Path,
+    require_oracle: str,
+) -> None:
+    _ = require_oracle
+    pyproject = tmp_path / "pyproject.toml"
+    pyproject.write_text(
+        '[project]\nname = "demo"\nversion = "0.1.0"\ndependencies = ["requests==2.31.0"]\n',
+        encoding="utf-8",
+    )
+    # Confirm real osv-scanner python/pyprojecttoml plugin recognizes the manifest in dir mode
+    oracle_recs = oracle_extract_tuples(tmp_path, mode="dir", plugins=("python/pyprojecttoml",))
+    assert ("PyPI", "demo", "0.1.0") in oracle_recs
+    # And py-osv-scanner extracts the actual declared PyPI dependencies
+    discovered = discover_lockfiles(tmp_path)
+    assert discovered == [pyproject.resolve()]
+    pkgs = extract_packages(pyproject)
+    assert [(p.ecosystem, p.name, p.version) for p in pkgs] == [("PyPI", "requests", "2.31.0")]
+
+
+def test_uv_lock_populates_is_dev_from_workspace_groups(tmp_path: Path) -> None:
+    uv_lock = tmp_path / "uv.lock"
+    uv_lock.write_text(
+        """version = 1
+requires-python = ">=3.12"
+
+[[package]]
+name = "my-app"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [
+    { name = "requests" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "pytest" },
+]
+
+[[package]]
+name = "requests"
+version = "2.31.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "urllib3" },
+]
+
+[[package]]
+name = "urllib3"
+version = "2.2.1"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "pytest"
+version = "8.3.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pluggy" },
+    { name = "urllib3" },
+]
+
+[[package]]
+name = "pluggy"
+version = "1.5.0"
+source = { registry = "https://pypi.org/simple" }
+""",
+        encoding="utf-8",
+    )
+    pkgs = extract_packages(uv_lock)
+    by_name = {p.name: p.is_dev for p in pkgs}
+    assert by_name == {
+        "my-app": False,
+        "requests": False,
+        "urllib3": False,  # shared by prod + dev -> runtime wins
+        "pytest": True,
+        "pluggy": True,  # transitive dev-only
+    }
+
+    # Also verify this repository's own uv.lock marks dev tools (pytest/mypy/ruff) as is_dev=True
+    repo_uv_lock = Path(__file__).resolve().parent.parent / "uv.lock"
+    if repo_uv_lock.is_file():
+        repo_by_name = {p.name: p.is_dev for p in extract_packages(repo_uv_lock)}
+        assert repo_by_name.get("pytest") is True
+        assert repo_by_name.get("mypy") is True
+        assert repo_by_name.get("py-osv-scanner") is False
 
 
 @pytest.mark.oracle

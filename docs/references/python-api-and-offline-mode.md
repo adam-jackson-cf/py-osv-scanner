@@ -98,7 +98,8 @@ Calling `scan_lockfiles(..., offline=True)` or `--offline` without `offline_db_p
 
 - `payload["results"]` is a list matching the `osv-scanner --format json` schema, with `groups[].max_severity` populated from CVSS v2.0 / v3.x / v4.0 vectors (`src/py_osv_scanner/grouping.py`).
 - `AdvisoryGroup.fixed_versions` contains sorted fixed version strings from `affected[].ranges[].events[].fixed` (`src/py_osv_scanner/grouping.py`).
-- Disk caching can be enabled with `cache_dir=Path(...)` (or `--cache-dir`) to reuse hydrated `/v1/vulns/{id}` records within `cache_ttl_seconds` (`src/py_osv_scanner/client.py`).
+- Disk caching can be enabled with `cache_dir=Path(...)` (or `--cache-dir`) to atomically cache both `/v1/querybatch` responses and hydrated `/v1/vulns/{id}` records within `cache_ttl_seconds` (`src/py_osv_scanner/client.py`).
+- `OsvClient` pools keep-alive HTTP/HTTPS connections (supporting `with OsvClient(...) as client:` and `client.close()`) and honors `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` alongside `NO_PROXY`/`no_proxy` (`src/py_osv_scanner/client.py`).
 
 ## Related Docs
 

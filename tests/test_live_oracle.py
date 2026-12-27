@@ -45,7 +45,8 @@ def test_live_api_osv_dev_parity_against_real_osv_scanner(
 ) -> None:
     _ = require_oracle
     req_file = tmp_path / "requirements.txt"
-    req_file.write_text("requests==2.30.0\nurllib3==1.26.15\n", encoding="utf-8")
+    # urllib3==1.24.1 includes live CVSS v4.0 advisories (e.g. GHSA-2xpw-w6gg-jr37)
+    req_file.write_text("requests==2.30.0\nurllib3==1.24.1\n", encoding="utf-8")
 
     pkg_lock = tmp_path / "package-lock.json"
     pkg_lock.write_text(
@@ -87,6 +88,22 @@ def test_live_api_osv_dev_parity_against_real_osv_scanner(
 
     expected = _group_fingerprints(oracle_payload)
     actual = _group_fingerprints(py_osv_scanner_payload)
+
+    # Confirm live oracle actually exercised CVSS v4.0 scoring alongside CVSS v3.x
+    seen_severity_types = {
+        str(sev.get("type") or "")
+        for result in py_osv_scanner_payload.get("results", []) or []
+        for pkg_entry in result.get("packages", []) or []
+        for vuln in pkg_entry.get("vulnerabilities", []) or []
+        for sev in vuln.get("severity", []) or []
+        if isinstance(sev, dict)
+    }
+    assert "CVSS_V4" in seen_severity_types, (
+        f"Expected at least one live CVSS_V4 advisory, saw {sorted(seen_severity_types)}"
+    )
+    assert "CVSS_V3" in seen_severity_types, (
+        f"Expected at least one live CVSS_V3 advisory, saw {sorted(seen_severity_types)}"
+    )
 
     assert expected, "Expected known historical vulnerabilities from live api.osv.dev"
     assert set(actual.keys()) == set(expected.keys()), (

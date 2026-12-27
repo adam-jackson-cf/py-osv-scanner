@@ -35,7 +35,9 @@ from py_osv_scanner.models import (
     build_purl,
 )
 from py_osv_scanner.parsers import (
+    CSPROJ_PATTERN,
     GO_MANIFEST_NAME,
+    GRADLE_CATALOG_PATTERN,
     LOCKFILE_NAMES,
     REQUIREMENTS_PATTERN,
     UnsupportedLockfileError,
@@ -50,12 +52,14 @@ from py_osv_scanner.scanner import (
     scan_lockfiles,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
+    "CSPROJ_PATTERN",
     "DEFAULT_EXCLUDED_DIRS",
     "DEFAULT_OSV_API_URL",
     "GO_MANIFEST_NAME",
+    "GRADLE_CATALOG_PATTERN",
     "LOCKFILE_NAMES",
     "REQUIREMENTS_PATTERN",
     "AdvisoryGroup",
