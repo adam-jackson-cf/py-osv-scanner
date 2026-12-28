@@ -38,22 +38,26 @@ from py_osv_scanner.parsers import (
     CSPROJ_PATTERN,
     GO_MANIFEST_NAME,
     GRADLE_CATALOG_PATTERN,
+    GRADLE_LOCKFILE_NAMES,
+    GRADLE_SCRIPT_NAMES,
     LOCKFILE_NAMES,
     REQUIREMENTS_PATTERN,
     UnsupportedLockfileError,
     extract_packages,
     is_supported_lockfile,
+    parse_gradle_script,
 )
 from py_osv_scanner.scanner import (
     DEFAULT_EXCLUDED_DIRS,
     OfflineScanError,
     discover_lockfiles,
     filter_covered_manifests,
+    has_covering_lockfile,
     scan_directory,
     scan_lockfiles,
 )
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 __all__ = [
     "CSPROJ_PATTERN",
@@ -61,6 +65,8 @@ __all__ = [
     "DEFAULT_OSV_API_URL",
     "GO_MANIFEST_NAME",
     "GRADLE_CATALOG_PATTERN",
+    "GRADLE_LOCKFILE_NAMES",
+    "GRADLE_SCRIPT_NAMES",
     "LOCKFILE_NAMES",
     "REQUIREMENTS_PATTERN",
     "AdvisoryGroup",
@@ -87,7 +93,9 @@ __all__ = [
     "filter_covered_manifests",
     "fixed_versions_for_package",
     "group_severity",
+    "has_covering_lockfile",
     "is_supported_lockfile",
+    "parse_gradle_script",
     "primary_advisory_id",
     "resolve_api_base_url",
     "scan_directory",

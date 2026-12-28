@@ -5,6 +5,13 @@ All notable changes to `py-osv-scanner` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-28
+
+### Added
+- **Gradle build script fallback parser:** Added `parse_gradle_script` (and registered `build.gradle` / `build.gradle.kts` in `LOCKFILE_NAMES`, `extract_packages`, `discover_lockfiles`, and `scan_lockfiles`) with string-literal-aware comment stripping (including nested Kotlin `/* ... */` block comments), Groovy/Kotlin string and map/named-argument dependency notations, `ext`/`val`/`def`/`extra[...]` variable interpolation, `is_dev` test-configuration classification, and automatic suppression when sibling `gradle.lockfile` / `buildscript-gradle.lockfile` exists.
+- **Unresolved Maven version warnings:** `scan_lockfiles` and `scan_directory` now emit a clear warning in `ScanResult.warnings` whenever a `pom.xml` contains Maven dependencies with unresolved or missing versions (such as from an external parent POM or BOM).
+- **On-disk covering-lockfile helper for scoped scans:** Exported `has_covering_lockfile(manifest_path, scan_root, *, excluded_dirs=..., include_predicate=...)` and added optional `scan_root`/`include_predicate` support to `filter_covered_manifests` so scoped/partial scans suppress manifests covered by ancestor or sibling lockfiles (`Cargo.lock`, Python lockfiles, `gradle.lockfile`, `go.mod`, descendant `*.csproj`) without reimplementing precedence logic downstream.
+
 ## [0.3.0] - 2026-12-28
 
 ### Changed

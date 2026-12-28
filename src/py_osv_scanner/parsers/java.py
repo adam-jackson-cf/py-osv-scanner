@@ -15,6 +15,40 @@ from py_osv_scanner.versions import normalize_pinned_version
 _PROP_RE = re.compile(r"\$\{([^}]+)\}")
 _FORBIDDEN_XML_RE = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 _MAX_INTERPOLATION_DEPTH = 10
+_MAX_GRADLE_INTERP_DEPTH = 5
+GRADLE_SCRIPT_NAMES = frozenset({"build.gradle", "build.gradle.kts"})
+GRADLE_LOCKFILE_NAMES = frozenset({"gradle.lockfile", "buildscript-gradle.lockfile"})
+_GRADLE_BASE_CFGS = (
+    r"implementation|api|compileOnly|runtimeOnly|compile|runtime"
+    r"|annotationProcessor|kapt|ksp"
+)
+_GRADLE_SUFFIX_CFGS = (
+    r"Implementation|Api|CompileOnly|RuntimeOnly|Compile|Runtime"
+    r"|AnnotationProcessor|Kapt|Ksp"
+)
+_GRADLE_CFG_PATTERN = (
+    rf"(?:{_GRADLE_BASE_CFGS}|[a-z][A-Za-z0-9]*(?:{_GRADLE_SUFFIX_CFGS}))"
+)
+_GRADLE_STRING_DEP_RE = re.compile(
+    rf"\b(?P<cfg>{_GRADLE_CFG_PATTERN})"
+    r"""(?:\s*\(\s*|\s+)(?P<q>['"])(?P<coord>[^'"\r\n]+)(?P=q)"""
+)
+_GRADLE_PAREN_MAP_DEP_RE = re.compile(
+    rf"\b(?P<cfg>{_GRADLE_CFG_PATTERN})\s*\((?P<body>[^()]*)\)"
+)
+_GRADLE_GROOVY_MAP_DEP_RE = re.compile(
+    rf"\b(?P<cfg>{_GRADLE_CFG_PATTERN})[ \t]+(?P<body>[^\r\n;{{}}]+)"
+)
+_GRADLE_MAP_KV_RE = re.compile(
+    r"""\b(?P<key>group|name|version)\s*(?::|=)\s*(?P<q>['"])(?P<val>[^'"\r\n]+)(?P=q)"""
+)
+_GRADLE_PROP_ASSIGN_RE = re.compile(
+    r"""\b(?:(?:val|var|def)\s+|ext\.)?(?P<key>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*(?P<q>['"])(?P<val>[^'"\r\n]+)(?P=q)"""
+)
+_GRADLE_EXTRA_ASSIGN_RE = re.compile(
+    r"""\b(?:extra|ext)\[\s*(?P<kq>['"])(?P<key>[A-Za-z_][A-Za-z0-9_.-]*)(?P=kq)\s*\]\s*=\s*(?P<vq>['"])(?P<val>[^'"\r\n]+)(?P=vq)"""
+)
+_GRADLE_INTERP_RE = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_.-]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
 _DEFAULT_POM_SKIP_DIRS = frozenset(
     {
         ".git",
@@ -543,3 +577,188 @@ def parse_gradle_version_catalog(content: str, source_path: str = "") -> list[Ex
             seen.add(pkg.identity)
             packages.append(pkg)
     return packages
+
+
+def _scan_gradle_block_comment(
+    text: str, start: int, *, nested: bool
+) -> tuple[str, int]:
+    length = len(text)
+    depth = 1
+    idx = start + 2
+    newlines = 0
+    while idx < length and depth > 0:
+        pair = text[idx : idx + 2]
+        if nested and pair == "/*":
+            depth += 1
+            idx += 2
+        elif pair == "*/":
+            depth -= 1
+            idx += 2
+        else:
+            if text[idx] == "\n":
+                newlines += 1
+            idx += 1
+    return ("\n" * newlines if newlines else " "), idx
+
+
+def _scan_gradle_string(text: str, start: int, *, is_kotlin: bool) -> int:
+    length = len(text)
+    quote = text[start]
+    if text[start : start + 3] == quote * 3 and (quote == '"' or not is_kotlin):
+        delim = quote * 3
+        idx = start + 3
+        while idx < length:
+            if text.startswith(delim, idx):
+                return idx + 3
+            idx += 2 if not is_kotlin and text[idx] == "\\" else 1
+        return length
+    idx = start + 1
+    while idx < length:
+        ch = text[idx]
+        if ch in (quote, "\n"):
+            return idx + 1
+        if ch == "\\":
+            idx += (
+                3
+                if idx + 2 < length and text[idx + 1] == "\r" and text[idx + 2] == "\n"
+                else 2
+            )
+        else:
+            idx += 1
+    return length
+
+
+def _strip_gradle_comments(text: str, *, is_kotlin: bool = False) -> str:
+    """Strip // and /* */ comments from Gradle Groovy/Kotlin scripts while preserving string literals."""
+    length = len(text)
+    out: list[str] = []
+    idx = 0
+    while idx < length:
+        pair = text[idx : idx + 2]
+        if pair == "//":
+            nl = text.find("\n", idx + 2)
+            idx = length if nl == -1 else nl
+            out.append(" ")
+        elif pair == "/*":
+            replacement, idx = _scan_gradle_block_comment(text, idx, nested=is_kotlin)
+            out.append(replacement)
+        elif text[idx] in ("'", '"'):
+            end = _scan_gradle_string(text, idx, is_kotlin=is_kotlin)
+            out.append(text[idx:end])
+            idx = end
+        else:
+            out.append(text[idx])
+            idx += 1
+    return "".join(out)
+
+
+def _extract_gradle_props(text: str) -> dict[str, str]:
+    props: dict[str, str] = {}
+    for match in _GRADLE_PROP_ASSIGN_RE.finditer(text):
+        props[match.group("key")] = match.group("val")
+    for match in _GRADLE_EXTRA_ASSIGN_RE.finditer(text):
+        props[match.group("key")] = match.group("val")
+    return props
+
+
+def _resolve_gradle_props(value: str, props: dict[str, str]) -> str:
+    resolved = value.strip()
+    for _ in range(_MAX_GRADLE_INTERP_DEPTH):
+        if "$" not in resolved:
+            break
+        updated = _GRADLE_INTERP_RE.sub(
+            lambda m: props.get(m.group(1) or m.group(2) or "", m.group(0)),
+            resolved,
+        )
+        if updated == resolved:
+            break
+        resolved = updated
+    return resolved
+
+
+def _clean_gradle_version(raw_ver: str, props: dict[str, str]) -> str:
+    ver = _resolve_gradle_props(raw_ver, props)
+    if "@" in ver:
+        ver = ver.split("@", 1)[0].strip()
+    if not ver or "$" in ver or any(ch.isspace() for ch in ver):
+        return ""
+    ver = normalize_pinned_version(ver)
+    if not ver or not any(ch.isdigit() for ch in ver):
+        return ""
+    return ver
+
+
+def _is_gradle_dev_config(cfg: str) -> bool:
+    return "test" in cfg.lower()
+
+
+def parse_gradle_script(
+    content: str,
+    source_path: str = "",
+    *,
+    is_kotlin: bool | None = None,
+) -> list[ExtractedPackage]:
+    """Parse direct Maven coordinates from a Gradle build script (build.gradle / build.gradle.kts).
+
+    Comment-aware (ignores ``//`` and ``/* ... */`` including nested Kotlin block comments)
+    and supports both Groovy and Kotlin DSL string and map/named-argument dependency notations
+    with ``ext`` / ``val`` / ``def`` / ``extra[...]`` variable interpolation.
+    """
+    if not content:
+        return []
+    kotlin_mode = source_path.lower().endswith(".kts") if is_kotlin is None else is_kotlin
+    text = _strip_gradle_comments(content, is_kotlin=kotlin_mode)
+    props = _extract_gradle_props(text)
+
+    by_identity: dict[tuple[str, str, str], ExtractedPackage] = {}
+    order: list[tuple[str, str, str]] = []
+
+    def record(cfg: str, raw_group: str, raw_name: str, raw_ver: str) -> None:
+        group = _resolve_gradle_props(raw_group, props)
+        name = _resolve_gradle_props(raw_name, props)
+        ver = _clean_gradle_version(raw_ver, props)
+        if not group or not name or not ver:
+            return
+        if "$" in group or "$" in name or any(ch.isspace() for ch in group + name):
+            return
+        pkg = ExtractedPackage(
+            ecosystem="Maven",
+            name=f"{group}:{name}",
+            version=ver,
+            source_path=source_path,
+            is_dev=_is_gradle_dev_config(cfg),
+        )
+        existing = by_identity.get(pkg.identity)
+        if existing is None:
+            by_identity[pkg.identity] = pkg
+            order.append(pkg.identity)
+        elif existing.is_dev and not pkg.is_dev:
+            by_identity[pkg.identity] = pkg
+
+    # 1. String notation: implementation("group:name:version") / implementation 'group:name:version'
+    for match in _GRADLE_STRING_DEP_RE.finditer(text):
+        coord = match.group("coord").strip()
+        if any(ch.isspace() for ch in coord):
+            continue
+        parts = coord.split(":")
+        if len(parts) < 3:
+            continue
+        record(match.group("cfg"), parts[0], parts[1], parts[2])
+
+    # 2. Parenthesized map / named-arg notation (Groovy & Kotlin DSL)
+    for match in _GRADLE_PAREN_MAP_DEP_RE.finditer(text):
+        body = match.group("body")
+        fields = {kv.group("key"): kv.group("val") for kv in _GRADLE_MAP_KV_RE.finditer(body)}
+        if "group" in fields and "name" in fields and "version" in fields:
+            record(match.group("cfg"), fields["group"], fields["name"], fields["version"])
+
+    # 3. Unparenthesized Groovy map notation: implementation group: 'g', name: 'a', version: 'v'
+    for match in _GRADLE_GROOVY_MAP_DEP_RE.finditer(text):
+        body = match.group("body")
+        if "(" in body:
+            continue
+        fields = {kv.group("key"): kv.group("val") for kv in _GRADLE_MAP_KV_RE.finditer(body)}
+        if "group" in fields and "name" in fields and "version" in fields:
+            record(match.group("cfg"), fields["group"], fields["name"], fields["version"])
+
+    return [by_identity[ident] for ident in order]

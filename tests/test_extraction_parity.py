@@ -8,7 +8,11 @@ from pathlib import Path
 
 import pytest
 
-from py_osv_scanner import filter_covered_manifests
+from py_osv_scanner import (
+    filter_covered_manifests,
+    has_covering_lockfile,
+    parse_gradle_script,
+)
 from py_osv_scanner.parsers import extract_packages
 from py_osv_scanner.parsers.java import index_repo_poms
 from py_osv_scanner.scanner import discover_lockfiles
@@ -1329,6 +1333,13 @@ def test_filter_covered_manifests_public_export_and_rules() -> None:
         Path("dotnet-ws/Directory.Packages.props"),
         Path("dotnet-ws/src/App/App.csproj"),
         Path("dotnet-standalone/Directory.Packages.props"),
+        # Gradle: gradle.lockfile / buildscript-gradle.lockfile cover sibling build.gradle*
+        Path("gradle-locked/gradle.lockfile"),
+        Path("gradle-locked/build.gradle"),
+        Path("gradle-locked/build.gradle.kts"),
+        Path("gradle-bs-locked/buildscript-gradle.lockfile"),
+        Path("gradle-bs-locked/build.gradle.kts"),
+        Path("gradle-unlocked/build.gradle.kts"),
         # Go: go.mod covers same-dir go.sum; standalone go.sum kept
         Path("go-svc/go.mod"),
         Path("go-svc/go.sum"),
@@ -1344,9 +1355,230 @@ def test_filter_covered_manifests_public_export_and_rules() -> None:
         Path("py-standalone/pyproject.toml"),
         Path("dotnet-ws/src/App/App.csproj"),
         Path("dotnet-standalone/Directory.Packages.props"),
+        Path("gradle-locked/gradle.lockfile"),
+        Path("gradle-bs-locked/buildscript-gradle.lockfile"),
+        Path("gradle-unlocked/build.gradle.kts"),
         Path("go-svc/go.mod"),
         Path("go-sum-only/go.sum"),
     ]
+
+
+def test_gradle_script_groovy_and_kotlin_comment_aware_extraction(tmp_path: Path) -> None:
+    """Verify build.gradle and build.gradle.kts extraction across notations, comments, and invariants."""
+    groovy_path = tmp_path / "groovy" / "build.gradle"
+    groovy_path.parent.mkdir(parents=True)
+    groovy_path.write_text(
+        """
+ext {
+    springVersion = '5.3.30'
+    cyclicA = "$cyclicB"
+    cyclicB = "$cyclicA"
+}
+def jacksonVer = "2.17.0"
+ext.guavaVer = '33.1.0-jre'
+def repoUrl = "https://maven.example.com//not-a-comment /* also-string */"
+
+dependencies {
+    // implementation 'com.evil:commented-line:1.0.0'
+    /*
+     * implementation 'com.evil:commented-block:2.0.0'
+     */
+    testImplementation 'org.slf4j:slf4j-api:2.0.12'
+    implementation 'org.slf4j:slf4j-api:2.0.12'
+    implementation "org.springframework:spring-core:${springVersion}"
+    api group: 'com.fasterxml.jackson.core', name: 'jackson-databind', version: "$jacksonVer"
+    runtimeOnly(version: "$guavaVer", name: 'guava', group: 'com.google.guava')
+    implementation 'com.example:android-lib:1.4.2@aar'
+    implementation 'com.example:classified:3.0.1:jdk15'
+    implementation 'com.example:bracket-pin:[2.5.0]'
+    testRuntimeOnly 'org.junit.jupiter:junit-jupiter:5.10.2'
+    androidTestImplementation 'androidx.test.espresso:espresso-core:3.5.1'
+    // Unpinned / dynamic / unresolved must be skipped
+    implementation 'com.example:dynamic-plus:1.2.+'
+    implementation 'com.example:wildcard:2.*'
+    implementation 'com.example:range:[1.0.0,2.0.0)'
+    implementation "com.example:unresolved:${missingVar}"
+    implementation "com.example:cyclic:${cyclicA}"
+}
+""",
+        encoding="utf-8",
+    )
+
+    groovy_actual = {
+        (p.ecosystem, p.name, p.version, p.is_dev)
+        for p in extract_packages(groovy_path)
+    }
+    assert groovy_actual == {
+        ("Maven", "org.slf4j:slf4j-api", "2.0.12", False),  # prod promotes over test
+        ("Maven", "org.springframework:spring-core", "5.3.30", False),
+        ("Maven", "com.fasterxml.jackson.core:jackson-databind", "2.17.0", False),
+        ("Maven", "com.google.guava:guava", "33.1.0-jre", False),
+        ("Maven", "com.example:android-lib", "1.4.2", False),
+        ("Maven", "com.example:classified", "3.0.1", False),
+        ("Maven", "com.example:bracket-pin", "2.5.0", False),
+        ("Maven", "org.junit.jupiter:junit-jupiter", "5.10.2", True),
+        ("Maven", "androidx.test.espresso:espresso-core", "3.5.1", True),
+    }
+
+    kotlin_path = tmp_path / "kotlin" / "build.gradle.kts"
+    kotlin_path.parent.mkdir(parents=True)
+    kotlin_path.write_text(
+        '''
+val ktorVersion = "2.3.10"
+extra["logbackVersion"] = "1.5.6"
+val rawDoc = """/* not a comment */ // also literal"""
+
+dependencies {
+    /* outer comment
+       /* nested Kotlin block comment
+          implementation("com.evil:nested-comment:1.0.0")
+       */
+       implementation("com.evil:still-inside-outer:2.0.0")
+    */
+    implementation("io.ktor:ktor-server-core:$ktorVersion")
+    api(
+        group = "ch.qos.logback",
+        name = "logback-classic",
+        version = "${logbackVersion}"
+    )
+    integrationTestImplementation("io.mockk:mockk:1.13.10")
+}
+''',
+        encoding="utf-8",
+    )
+
+    kotlin_actual = {
+        (p.ecosystem, p.name, p.version, p.is_dev)
+        for p in extract_packages(kotlin_path)
+    }
+    assert kotlin_actual == {
+        ("Maven", "io.ktor:ktor-server-core", "2.3.10", False),
+        ("Maven", "ch.qos.logback:logback-classic", "1.5.6", False),
+        ("Maven", "io.mockk:mockk", "1.13.10", True),
+    }
+
+    # Direct top-level parse_gradle_script helper works identically
+    assert parse_gradle_script('implementation("com.foo:bar:1.0.0")', "build.gradle.kts") == [
+        p
+        for p in extract_packages(
+            "build.gradle.kts", content='implementation("com.foo:bar:1.0.0")'
+        )
+    ]
+
+    # When gradle.lockfile exists alongside build.gradle, discover_lockfiles suppresses build.gradle
+    (groovy_path.parent / "gradle.lockfile").write_text(
+        "org.slf4j:slf4j-api:2.0.12=compileClasspath\n", encoding="utf-8"
+    )
+    discovered_rel = {
+        p.relative_to(tmp_path.resolve()).as_posix() for p in discover_lockfiles(tmp_path)
+    }
+    assert discovered_rel == {
+        "groovy/gradle.lockfile",
+        "kotlin/build.gradle.kts",
+    }
+
+
+def test_has_covering_lockfile_and_scoped_filter_invariants(tmp_path: Path) -> None:
+    """Verify on-disk covering-lockfile precedence, scan_root boundary, symlinks, and predicates."""
+    # Lockfile OUTSIDE scan_root must NEVER cover manifests inside scan_root
+    (tmp_path / "Cargo.lock").write_text("version = 3\n", encoding="utf-8")
+    (tmp_path / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+
+    repo = tmp_path / "repo"
+    (repo / "rust-ws" / "crates" / "member").mkdir(parents=True)
+    (repo / "rust-ws" / "Cargo.lock").write_text("version = 3\n", encoding="utf-8")
+    rust_member = repo / "rust-ws" / "crates" / "member" / "Cargo.toml"
+    rust_member.write_text('[package]\nname = "m"\n', encoding="utf-8")
+
+    rust_uncovered = repo / "rust-solo" / "Cargo.toml"
+    rust_uncovered.parent.mkdir(parents=True)
+    rust_uncovered.write_text('[package]\nname = "s"\n', encoding="utf-8")
+
+    (repo / "py-ws" / "packages" / "lib").mkdir(parents=True)
+    (repo / "py-ws" / "poetry.lock").write_text("", encoding="utf-8")
+    py_member = repo / "py-ws" / "packages" / "lib" / "pyproject.toml"
+    py_member.write_text('[project]\nname = "lib"\n', encoding="utf-8")
+
+    py_uncovered = repo / "py-solo" / "pyproject.toml"
+    py_uncovered.parent.mkdir(parents=True)
+    py_uncovered.write_text('[project]\nname = "solo"\n', encoding="utf-8")
+
+    (repo / "gradle-locked").mkdir(parents=True)
+    (repo / "gradle-locked" / "gradle.lockfile").write_text("", encoding="utf-8")
+    gradle_covered = repo / "gradle-locked" / "build.gradle.kts"
+    gradle_covered.write_text("", encoding="utf-8")
+
+    gradle_uncovered = repo / "gradle-open" / "build.gradle"
+    gradle_uncovered.parent.mkdir(parents=True)
+    gradle_uncovered.write_text("", encoding="utf-8")
+
+    (repo / "go-svc").mkdir(parents=True)
+    (repo / "go-svc" / "go.mod").write_text("module x\n", encoding="utf-8")
+    go_sum_covered = repo / "go-svc" / "go.sum"
+    go_sum_covered.write_text("", encoding="utf-8")
+
+    (repo / "dotnet-ws" / "src" / "App").mkdir(parents=True)
+    cpm_covered = repo / "dotnet-ws" / "Directory.Packages.props"
+    cpm_covered.write_text("<Project />", encoding="utf-8")
+    (repo / "dotnet-ws" / "src" / "App" / "App.csproj").write_text("<Project />", encoding="utf-8")
+
+    # .csproj only inside excluded dir (build/) must NOT cover Directory.Packages.props
+    (repo / "dotnet-excl" / "build").mkdir(parents=True)
+    cpm_excl = repo / "dotnet-excl" / "Directory.Packages.props"
+    cpm_excl.write_text("<Project />", encoding="utf-8")
+    (repo / "dotnet-excl" / "build" / "Generated.csproj").write_text("<Project />", encoding="utf-8")
+
+    # Direct single-path queries
+    assert has_covering_lockfile(rust_member, repo) is True
+    assert has_covering_lockfile(rust_uncovered, repo) is False  # outer tmp_path/Cargo.lock ignored
+    assert has_covering_lockfile(py_member, repo) is True
+    assert has_covering_lockfile(py_uncovered, repo) is False  # outer tmp_path/uv.lock ignored
+    assert has_covering_lockfile(gradle_covered, repo) is True
+    assert has_covering_lockfile(gradle_uncovered, repo) is False
+    assert has_covering_lockfile(go_sum_covered, repo) is True
+    assert has_covering_lockfile(cpm_covered, repo) is True
+    assert has_covering_lockfile(cpm_excl, repo) is False
+
+    # include_predicate rejecting the covering lockfile (e.g. gitignored) leaves manifest uncovered
+    assert (
+        has_covering_lockfile(
+            rust_member,
+            repo,
+            include_predicate=lambda p: p.name != "Cargo.lock",
+        )
+        is False
+    )
+
+    # Scoped filter_covered_manifests(..., scan_root=repo) suppresses covered manifests even when
+    # workspace-root lockfiles are omitted from the scoped candidate list
+    scoped_candidates = [
+        rust_member,
+        rust_uncovered,
+        py_member,
+        py_uncovered,
+        gradle_covered,
+        gradle_uncovered,
+        go_sum_covered,
+        cpm_covered,
+        cpm_excl,
+    ]
+    assert filter_covered_manifests(scoped_candidates, scan_root=repo) == [
+        rust_uncovered,
+        py_uncovered,
+        gradle_uncovered,
+        cpm_excl,
+    ]
+
+    # Symlinked lockfile pointing outside scan_root must NOT count as covering
+    sym_dir = repo / "sym-ws"
+    sym_dir.mkdir()
+    sym_cargo = sym_dir / "Cargo.toml"
+    sym_cargo.write_text('[package]\nname = "sym"\n', encoding="utf-8")
+    try:
+        (sym_dir / "Cargo.lock").symlink_to(tmp_path / "Cargo.lock")
+    except OSError:
+        return
+    assert has_covering_lockfile(sym_cargo, repo) is False
 
 
 @pytest.mark.oracle

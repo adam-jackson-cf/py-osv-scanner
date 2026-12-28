@@ -8,7 +8,7 @@ import time
 import pytest
 
 from py_osv_scanner.parsers.go import parse_go_mod
-from py_osv_scanner.parsers.java import parse_pom_xml
+from py_osv_scanner.parsers.java import parse_gradle_script, parse_pom_xml
 from py_osv_scanner.parsers.javascript import (
     parse_bun_lock,
     parse_package_lock_json,
@@ -113,6 +113,8 @@ def test_adversarial_100kb_malformed_lines_no_redos() -> None:
     parse_yarn_lock(huge_junk + ':\n  version "1.0.0"\n', "yarn.lock")
     parse_pnpm_lock_yaml("packages:\n  " + huge_junk + ":\n", "pnpm-lock.yaml")
     parse_go_mod("require (\n  " + huge_junk + "\n)\n", "go.mod")
+    parse_gradle_script("dependencies {\n  implementation '" + huge_junk + "'\n}\n", "build.gradle")
+    parse_gradle_script("/* " + ("/* " * 50) + huge_junk, "build.gradle.kts")
     parse_gemfile_lock("GEM\n  specs:\n    " + huge_junk + "\n", "Gemfile.lock")
     with pytest.raises(json.JSONDecodeError):
         parse_bun_lock("{" + huge_junk, "bun.lock")

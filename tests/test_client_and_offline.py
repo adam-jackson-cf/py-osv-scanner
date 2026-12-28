@@ -1127,3 +1127,100 @@ def test_osv_client_advisory_cache_isolated_by_api_base_url(tmp_path: Path) -> N
         srv_a.server_close()
         srv_b.shutdown()
         srv_b.server_close()
+
+
+def test_scan_lockfiles_emits_unresolved_maven_version_warnings(tmp_path: Path) -> None:
+    """scan_lockfiles emits a warning in ScanResult.warnings for pom.xml deps with unresolved versions."""
+    db_root = tmp_path / "db"
+    db_root.mkdir()
+
+    # 1. Mixed resolved + 2 unresolved deps -> emits warning with exact count=2
+    mixed_repo = tmp_path / "mixed"
+    mixed_repo.mkdir()
+    (mixed_repo / "pom.xml").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <parent>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-parent</artifactId>
+    <version>3.2.0</version>
+  </parent>
+  <groupId>com.example</groupId>
+  <artifactId>mixed</artifactId>
+  <version>1.0.0</version>
+  <dependencies>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>2.0.12</version>
+    </dependency>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter-web</artifactId>
+    </dependency>
+    <dependency>
+      <groupId>com.example</groupId>
+      <artifactId>from-external-prop</artifactId>
+      <version>${external.version}</version>
+    </dependency>
+  </dependencies>
+</project>
+""",
+        encoding="utf-8",
+    )
+    mixed_res = scan_directory(mixed_repo, offline=True, offline_db_path=db_root)
+    assert mixed_res.warnings == (
+        "pom.xml: skipped 2 Maven dependency(ies) with unresolved versions "
+        "(for example from an external parent or BOM)",
+    )
+
+    # 2. All deps unresolved (0 queryable packages) -> STILL emits warning
+    only_unresolved_repo = tmp_path / "only-unresolved"
+    (only_unresolved_repo / "sub").mkdir(parents=True)
+    (only_unresolved_repo / "sub" / "pom.xml").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>unres</artifactId>
+  <version>1.0.0</version>
+  <dependencies>
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-starter</artifactId>
+    </dependency>
+  </dependencies>
+</project>
+""",
+        encoding="utf-8",
+    )
+    only_res = scan_directory(only_unresolved_repo, offline=True, offline_db_path=db_root)
+    assert only_res.warnings == (
+        "sub/pom.xml: skipped 1 Maven dependency(ies) with unresolved versions "
+        "(for example from an external parent or BOM)",
+    )
+
+    # 3. All deps resolved -> NO warning
+    clean_repo = tmp_path / "clean"
+    clean_repo.mkdir()
+    (clean_repo / "pom.xml").write_text(
+        """<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>com.example</groupId>
+  <artifactId>clean</artifactId>
+  <version>1.0.0</version>
+  <dependencies>
+    <dependency>
+      <groupId>org.slf4j</groupId>
+      <artifactId>slf4j-api</artifactId>
+      <version>2.0.12</version>
+    </dependency>
+  </dependencies>
+</project>
+""",
+        encoding="utf-8",
+    )
+    clean_res = scan_directory(clean_repo, offline=True, offline_db_path=db_root)
+    assert clean_res.warnings == ()

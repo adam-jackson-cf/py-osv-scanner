@@ -15,6 +15,8 @@ from py_osv_scanner.grouping import build_advisory_groups
 from py_osv_scanner.models import ExtractedPackage, PackageResult, ScanResult, SourceResult
 from py_osv_scanner.parsers import (
     GO_MANIFEST_NAME,
+    GRADLE_LOCKFILE_NAMES,
+    GRADLE_SCRIPT_NAMES,
     UnsupportedLockfileError,
     extract_packages,
     is_supported_lockfile,
@@ -148,6 +150,13 @@ def scan_lockfiles(
                 continue
         for item_warn in caught:
             collected_warnings.append(str(item_warn.message))
+        if (fmt or file_path.name) == "pom.xml":
+            unresolved_count = sum(1 for pkg in pkgs if not pkg.version)
+            if unresolved_count:
+                collected_warnings.append(
+                    f"{display_path}: skipped {unresolved_count} Maven dependency(ies) "
+                    "with unresolved versions (for example from an external parent or BOM)"
+                )
         extracted_by_source.append((display_path, pkgs))
         all_packages.extend(pkgs)
 
@@ -198,26 +207,160 @@ def scan_lockfiles(
     )
 
 
-def _safe_resolved_parent(path: Path) -> Path:
+def _safe_resolve(path: Path) -> Path | None:
     try:
-        return path.resolve(strict=False).parent
+        return path.resolve(strict=False)
     except (OSError, RuntimeError):
-        return path.parent
+        return None
 
 
-def filter_covered_manifests(paths: Sequence[Path]) -> list[Path]:
+def _safe_resolved_parent(path: Path) -> Path:
+    resolved = _safe_resolve(path)
+    return resolved.parent if resolved is not None else path.parent
+
+
+def _is_included_file_in_root(
+    candidate: Path,
+    resolved_root: Path,
+    include_predicate: Callable[[Path], bool] | None,
+) -> bool:
+    resolved = _safe_resolve(candidate)
+    if resolved is None or not resolved.is_file():
+        return False
+    try:
+        if not resolved.is_relative_to(resolved_root):
+            return False
+    except ValueError:
+        return False
+    return include_predicate is None or include_predicate(candidate)
+
+
+def _has_ancestor_lockfile_on_disk(
+    start_dir: Path,
+    resolved_root: Path,
+    lockfile_names: frozenset[str],
+    include_predicate: Callable[[Path], bool] | None,
+) -> bool:
+    try:
+        if not start_dir.is_relative_to(resolved_root):
+            return False
+    except ValueError:
+        return False
+    for directory in (start_dir, *start_dir.parents):
+        for lock_name in lockfile_names:
+            if _is_included_file_in_root(
+                directory / lock_name, resolved_root, include_predicate
+            ):
+                return True
+        if directory == resolved_root:
+            break
+    return False
+
+
+def _has_descendant_csproj_on_disk(
+    start_dir: Path,
+    resolved_root: Path,
+    excluded_dirs: frozenset[str],
+    include_predicate: Callable[[Path], bool] | None,
+) -> bool:
+    try:
+        if not start_dir.is_relative_to(resolved_root):
+            return False
+    except ValueError:
+        return False
+    for current_str, dirnames, filenames in os.walk(start_dir, topdown=True):
+        dirnames[:] = sorted(d for d in dirnames if d not in excluded_dirs)
+        current = Path(current_str)
+        for fname in filenames:
+            if fname.lower().endswith(".csproj") and _is_included_file_in_root(
+                current / fname, resolved_root, include_predicate
+            ):
+                return True
+    return False
+
+
+def has_covering_lockfile(
+    manifest_path: str | Path,
+    scan_root: str | Path,
+    *,
+    excluded_dirs: frozenset[str] = DEFAULT_EXCLUDED_DIRS,
+    include_predicate: Callable[[Path], bool] | None = None,
+) -> bool:
+    """Return True if ``manifest_path`` is already covered by a lockfile or project file on disk.
+
+    Intended for scoped or partial scans where the covering lockfile (e.g. workspace-root
+    ``Cargo.lock`` or ``uv.lock``) may live outside the scoped candidate file list but inside
+    ``scan_root``.
+
+    Checks:
+    - ``go.sum`` covered by sibling ``go.mod``
+    - ``build.gradle`` / ``build.gradle.kts`` covered by sibling ``gradle.lockfile`` or
+      ``buildscript-gradle.lockfile``
+    - ``Cargo.toml`` covered by same-directory or ancestor ``Cargo.lock`` up to ``scan_root``
+    - ``pyproject.toml`` covered by same-directory or ancestor Python lockfile
+      (``uv.lock``, ``poetry.lock``, ``pdm.lock``, ``Pipfile.lock``) up to ``scan_root``
+    - ``Directory.Packages.props`` covered by any ``*.csproj`` in the same or a descendant
+      directory (respecting ``excluded_dirs``)
+    """
+    resolved_path = _safe_resolve(Path(manifest_path))
+    resolved_root = _safe_resolve(Path(scan_root))
+    if resolved_path is None or resolved_root is None:
+        return False
+
+    name = resolved_path.name
+    parent = resolved_path.parent
+    if name == "go.sum":
+        return _is_included_file_in_root(
+            parent / GO_MANIFEST_NAME, resolved_root, include_predicate
+        )
+    if name in GRADLE_SCRIPT_NAMES:
+        return any(
+            _is_included_file_in_root(parent / lock, resolved_root, include_predicate)
+            for lock in GRADLE_LOCKFILE_NAMES
+        )
+    if name == "Cargo.toml":
+        return _has_ancestor_lockfile_on_disk(
+            parent, resolved_root, frozenset({"Cargo.lock"}), include_predicate
+        )
+    if name == "pyproject.toml":
+        return _has_ancestor_lockfile_on_disk(
+            parent, resolved_root, _PYTHON_LOCKFILE_NAMES, include_predicate
+        )
+    if name == "Directory.Packages.props":
+        return _has_descendant_csproj_on_disk(
+            parent, resolved_root, excluded_dirs, include_predicate
+        )
+    return False
+
+
+def filter_covered_manifests(
+    paths: Sequence[Path],
+    *,
+    scan_root: str | Path | None = None,
+    excluded_dirs: frozenset[str] = DEFAULT_EXCLUDED_DIRS,
+    include_predicate: Callable[[Path], bool] | None = None,
+) -> list[Path]:
     """Suppress manifests already covered by authoritative lockfiles or project files.
 
     Removes:
     - ``go.sum`` when ``go.mod`` exists in the same directory
+    - ``build.gradle`` / ``build.gradle.kts`` when ``gradle.lockfile`` or
+      ``buildscript-gradle.lockfile`` exists in the same directory
     - ``Cargo.toml`` in the same directory or a subdirectory of ``Cargo.lock``
     - ``pyproject.toml`` in the same directory or a subdirectory of a Python lockfile
       (``uv.lock``, ``poetry.lock``, ``pdm.lock``, ``Pipfile.lock``)
     - ``Directory.Packages.props`` when any ``*.csproj`` exists in the same directory
       or a subdirectory of it
+
+    When ``scan_root`` is provided, also checks the filesystem within ``scan_root`` via
+    :func:`has_covering_lockfile` so scoped/partial scans suppress member manifests covered by
+    workspace-root lockfiles not present in ``paths``.
     """
     normalized = [(path, _safe_resolved_parent(path)) for path in paths]
     go_mod_dirs = {parent for path, parent in normalized if path.name == GO_MANIFEST_NAME}
+    gradle_lock_dirs = {
+        parent for path, parent in normalized if path.name in GRADLE_LOCKFILE_NAMES
+    }
     cargo_lock_dirs = [parent for path, parent in normalized if path.name == "Cargo.lock"]
     python_lock_dirs = [
         parent for path, parent in normalized if path.name in _PYTHON_LOCKFILE_NAMES
@@ -227,6 +370,8 @@ def filter_covered_manifests(paths: Sequence[Path]) -> list[Path]:
     filtered: list[Path] = []
     for path, parent in normalized:
         if path.name == "go.sum" and parent in go_mod_dirs:
+            continue
+        if path.name in GRADLE_SCRIPT_NAMES and parent in gradle_lock_dirs:
             continue
         if path.name == "Cargo.toml" and any(
             parent.is_relative_to(lock_dir) for lock_dir in cargo_lock_dirs
@@ -238,6 +383,13 @@ def filter_covered_manifests(paths: Sequence[Path]) -> list[Path]:
             continue
         if path.name == "Directory.Packages.props" and any(
             cp_parent.is_relative_to(parent) for cp_parent in csproj_parents
+        ):
+            continue
+        if scan_root is not None and has_covering_lockfile(
+            path,
+            scan_root,
+            excluded_dirs=excluded_dirs,
+            include_predicate=include_predicate,
         ):
             continue
         filtered.append(path)

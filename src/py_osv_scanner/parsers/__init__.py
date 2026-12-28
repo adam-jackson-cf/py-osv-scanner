@@ -15,7 +15,10 @@ from py_osv_scanner.parsers.dotnet import (
 )
 from py_osv_scanner.parsers.go import parse_go_mod, parse_go_sum
 from py_osv_scanner.parsers.java import (
+    GRADLE_LOCKFILE_NAMES,
+    GRADLE_SCRIPT_NAMES,
     parse_gradle_lockfile,
+    parse_gradle_script,
     parse_gradle_version_catalog,
     parse_pom_xml,
 )
@@ -72,6 +75,8 @@ _EXACT_PARSERS: dict[str, ParserFn] = {
     # Tier 1 — Java / Gradle
     "pom.xml": parse_pom_xml,
     "libs.versions.toml": parse_gradle_version_catalog,
+    "build.gradle": parse_gradle_script,
+    "build.gradle.kts": parse_gradle_script,
     # Tier 1 — .NET
     "packages.lock.json": parse_packages_lock_json,
     "Directory.Packages.props": parse_directory_packages_props,
@@ -236,11 +241,14 @@ __all__ = [
     "CSPROJ_PATTERN",
     "GO_MANIFEST_NAME",
     "GRADLE_CATALOG_PATTERN",
+    "GRADLE_LOCKFILE_NAMES",
+    "GRADLE_SCRIPT_NAMES",
     "LOCKFILE_NAMES",
     "REQUIREMENTS_PATTERN",
     "UnsupportedLockfileError",
     "extract_packages",
     "get_parser",
     "is_supported_lockfile",
+    "parse_gradle_script",
     "parse_lockfile_spec",
 ]
