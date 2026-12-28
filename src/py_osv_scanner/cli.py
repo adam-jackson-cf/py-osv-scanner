@@ -83,6 +83,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default=30.0,
         help="HTTP request timeout in seconds (default: 30).",
     )
+    scan_parser.add_argument(
+        "--scan-go-mod-version",
+        action="store_true",
+        help="Emit Go stdlib from go.mod go/toolchain directives (matches osv-scanner ScanGoModVersion).",
+    )
 
     extract_parser = subparsers.add_parser(
         "extract",
@@ -99,6 +104,11 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=("json", "table"),
         default="table",
         help="Output format (default: table).",
+    )
+    extract_parser.add_argument(
+        "--scan-go-mod-version",
+        action="store_true",
+        help="Emit Go stdlib from go.mod go/toolchain directives (matches osv-scanner ScanGoModVersion).",
     )
 
     return parser
@@ -183,6 +193,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 api_base_url=args.api_url,
                 timeout_seconds=float(args.timeout),
                 cache_dir=cache_dir,
+                scan_go_mod_version=bool(args.scan_go_mod_version),
             )
         )
 
@@ -199,6 +210,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 api_base_url=args.api_url,
                 timeout_seconds=float(args.timeout),
                 cache_dir=cache_dir,
+                scan_go_mod_version=bool(args.scan_go_mod_version),
             )
         )
 
@@ -223,7 +235,9 @@ def _cmd_scan(args: argparse.Namespace) -> int:
 def _cmd_extract(args: argparse.Namespace) -> int:
     extracted: list[ExtractedPackage] = []
     for spec in args.lockfiles:
-        extracted.extend(extract_packages(spec))
+        extracted.extend(
+            extract_packages(spec, scan_go_mod_version=bool(args.scan_go_mod_version))
+        )
 
     if args.format == "json":
         payload = [

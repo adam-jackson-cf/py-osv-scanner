@@ -39,8 +39,20 @@ def _extract_toolchain_version(raw: str) -> str:
     return ""
 
 
-def parse_go_mod(content: str, source_path: str = "") -> list[ExtractedPackage]:
-    """Parse a go.mod file including go/toolchain stdlib, require, and replace directives."""
+def _normalize_go_stdlib_version(version: str) -> str:
+    """Normalize 2-part Go versions (e.g. ``1.23`` -> ``1.23.99``) to match osv-scanner."""
+    if version.count(".") == 1:
+        return f"{version}.99"
+    return version
+
+
+def parse_go_mod(
+    content: str,
+    source_path: str = "",
+    *,
+    scan_go_mod_version: bool = False,
+) -> list[ExtractedPackage]:
+    """Parse a go.mod file including require, replace, and opt-in stdlib directives."""
     requires: list[tuple[str, str]] = []
     replaces_exact: dict[tuple[str, str], tuple[str, str]] = {}
     replaces_any: dict[str, tuple[str, str]] = {}
@@ -144,17 +156,18 @@ def parse_go_mod(content: str, source_path: str = "") -> list[ExtractedPackage]:
             seen.add(pkg.identity)
             packages.append(pkg)
 
-    stdlib_version = toolchain_version or go_version
-    if stdlib_version:
-        stdlib_pkg = ExtractedPackage(
-            ecosystem="Go",
-            name="stdlib",
-            version=stdlib_version,
-            source_path=source_path,
-        )
-        if stdlib_pkg.identity not in seen:
-            seen.add(stdlib_pkg.identity)
-            packages.append(stdlib_pkg)
+    if scan_go_mod_version:
+        stdlib_version = toolchain_version or go_version
+        if stdlib_version:
+            stdlib_pkg = ExtractedPackage(
+                ecosystem="Go",
+                name="stdlib",
+                version=_normalize_go_stdlib_version(stdlib_version),
+                source_path=source_path,
+            )
+            if stdlib_pkg.identity not in seen:
+                seen.add(stdlib_pkg.identity)
+                packages.append(stdlib_pkg)
 
     return packages
 

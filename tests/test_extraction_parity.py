@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from py_osv_scanner import filter_covered_manifests
 from py_osv_scanner.parsers import extract_packages
 from py_osv_scanner.parsers.java import index_repo_poms
 from py_osv_scanner.scanner import discover_lockfiles
@@ -583,18 +584,12 @@ def test_tier1_extraction_parity_against_osv_scanner(
             primary_file = path
     assert primary_file is not None
 
-    config_path: Path | None = None
-    if case_name == "go_mod_with_replaces":
-        config_path = tmp_path / "osv-scanner.toml"
-        config_path.write_text("ScanGoModVersion = true\n", encoding="utf-8")
-
     spec = spec_template.format(file=str(primary_file)) if spec_template else None
     oracle_target = tmp_path if mode == "dir" else primary_file
     expected = oracle_extract_records(
         oracle_target,
         mode=mode,
         lockfile_spec=spec,
-        config_path=config_path,
     )
 
     py_osv_scanner_input: str | Path = spec if spec else primary_file
@@ -1221,6 +1216,11 @@ def test_bun_lockb_emits_warning_and_skips_cleanly(tmp_path: Path) -> None:
             "module example.com/svc\n\ngo 1.21.4\n\nrequire github.com/gin-gonic/gin v1.9.1\n",
             "1.21.4",
         ),
+        (
+            "two_part_go_directive_normalizes_to_99",
+            "module example.com/svc\n\ngo 1.23\n\nrequire github.com/gin-gonic/gin v1.9.1\n",
+            "1.23.99",
+        ),
     ],
 )
 def test_go_mod_stdlib_oracle_parity(
@@ -1233,52 +1233,120 @@ def test_go_mod_stdlib_oracle_parity(
     _ = (require_oracle, case_name)
     go_mod = tmp_path / "go.mod"
     go_mod.write_text(go_mod_content, encoding="utf-8")
-    cfg = tmp_path / "osv-scanner.toml"
-    cfg.write_text("ScanGoModVersion = true\n", encoding="utf-8")
 
-    expected = oracle_extract_records(tmp_path, mode="dir", config_path=cfg)
-    actual = {
+    # Default (scan_go_mod_version=False) matches default osv-scanner (stdlib omitted)
+    expected_default = oracle_extract_records(tmp_path, mode="dir")
+    actual_default = {
         (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
         for pkg in extract_packages(go_mod)
     }
-    assert actual == expected
-    assert actual == {
+    assert actual_default == expected_default == {
+        ("Go", "github.com/gin-gonic/gin", "1.9.1", False),
+    }
+
+    # Opt-in (scan_go_mod_version=True) matches osv-scanner with ScanGoModVersion = true
+    cfg = tmp_path / "osv-scanner.toml"
+    cfg.write_text("ScanGoModVersion = true\n", encoding="utf-8")
+    expected_optin = oracle_extract_records(tmp_path, mode="dir", config_path=cfg)
+    actual_optin = {
+        (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+        for pkg in extract_packages(go_mod, scan_go_mod_version=True)
+    }
+    assert actual_optin == expected_optin == {
         ("Go", "github.com/gin-gonic/gin", "1.9.1", False),
         ("Go", "stdlib", expected_stdlib_version, False),
     }
 
 
 def test_go_mod_stdlib_edge_cases(tmp_path: Path) -> None:
-    for rel, content, expected_records in [
+    for rel, content, expected_optin, expected_default in [
         (
             "default_tc/go.mod",
             "module example.com/a\n\ngo 1.22.5\ntoolchain default\n",
             {("Go", "stdlib", "1.22.5", False)},
+            set(),
         ),
         (
             "local_tc/go.mod",
             "module example.com/b\n\ngo 1.22.5\ntoolchain local\n",
             {("Go", "stdlib", "1.22.5", False)},
+            set(),
         ),
         (
             "two_part/go.mod",
             "module example.com/c\n\ngo 1.22 // min version\n",
-            {("Go", "stdlib", "1.22", False)},
+            {("Go", "stdlib", "1.22.99", False)},
+            set(),
+        ),
+        (
+            "two_part_tc/go.mod",
+            "module example.com/e\n\ngo 1.21.5\ntoolchain go1.23\n",
+            {("Go", "stdlib", "1.23.99", False)},
+            set(),
         ),
         (
             "no_go_ver/go.mod",
             "module example.com/d\n\nrequire golang.org/x/net v0.20.0\n",
+            {("Go", "golang.org/x/net", "0.20.0", False)},
             {("Go", "golang.org/x/net", "0.20.0", False)},
         ),
     ]:
         path = tmp_path / rel
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
-        actual = {
+        actual_default = {
             (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
             for pkg in extract_packages(path)
         }
-        assert actual == expected_records
+        actual_optin = {
+            (pkg.ecosystem, pkg.name, pkg.version, pkg.is_dev)
+            for pkg in extract_packages(path, scan_go_mod_version=True)
+        }
+        assert actual_default == expected_default
+        assert actual_optin == expected_optin
+
+
+def test_filter_covered_manifests_public_export_and_rules() -> None:
+    """Top-level filter_covered_manifests suppresses covered manifests and preserves order/objects."""
+    inputs = [
+        # Rust workspace: root Cargo.lock covers root and nested Cargo.toml; sibling kept
+        Path("rust-ws/Cargo.lock"),
+        Path("rust-ws/Cargo.toml"),
+        Path("rust-ws/crates/app/Cargo.toml"),
+        Path("rust-standalone/Cargo.toml"),
+        # Python workspaces: ancestor lockfiles cover nested pyproject.toml; sibling kept
+        Path("py-uv/uv.lock"),
+        Path("py-uv/pyproject.toml"),
+        Path("py-uv/packages/sub/pyproject.toml"),
+        Path("py-poetry/poetry.lock"),
+        Path("py-poetry/packages/sub/pyproject.toml"),
+        Path("py-pdm/pdm.lock"),
+        Path("py-pdm/packages/sub/pyproject.toml"),
+        Path("py-pipfile/Pipfile.lock"),
+        Path("py-pipfile/packages/sub/pyproject.toml"),
+        Path("py-standalone/pyproject.toml"),
+        # .NET CPM: *.csproj covers ancestor/same-dir Directory.Packages.props; standalone kept
+        Path("dotnet-ws/Directory.Packages.props"),
+        Path("dotnet-ws/src/App/App.csproj"),
+        Path("dotnet-standalone/Directory.Packages.props"),
+        # Go: go.mod covers same-dir go.sum; standalone go.sum kept
+        Path("go-svc/go.mod"),
+        Path("go-svc/go.sum"),
+        Path("go-sum-only/go.sum"),
+    ]
+    assert filter_covered_manifests(inputs) == [
+        Path("rust-ws/Cargo.lock"),
+        Path("rust-standalone/Cargo.toml"),
+        Path("py-uv/uv.lock"),
+        Path("py-poetry/poetry.lock"),
+        Path("py-pdm/pdm.lock"),
+        Path("py-pipfile/Pipfile.lock"),
+        Path("py-standalone/pyproject.toml"),
+        Path("dotnet-ws/src/App/App.csproj"),
+        Path("dotnet-standalone/Directory.Packages.props"),
+        Path("go-svc/go.mod"),
+        Path("go-sum-only/go.sum"),
+    ]
 
 
 @pytest.mark.oracle

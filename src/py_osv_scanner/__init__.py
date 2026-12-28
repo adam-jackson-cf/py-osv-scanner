@@ -48,11 +48,12 @@ from py_osv_scanner.scanner import (
     DEFAULT_EXCLUDED_DIRS,
     OfflineScanError,
     discover_lockfiles,
+    filter_covered_manifests,
     scan_directory,
     scan_lockfiles,
 )
 
-__version__ = "0.2.5"
+__version__ = "0.3.0"
 
 __all__ = [
     "CSPROJ_PATTERN",
@@ -83,6 +84,7 @@ __all__ = [
     "cvss_vector_base_score",
     "discover_lockfiles",
     "extract_packages",
+    "filter_covered_manifests",
     "fixed_versions_for_package",
     "group_severity",
     "is_supported_lockfile",

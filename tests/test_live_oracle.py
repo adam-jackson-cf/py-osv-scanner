@@ -81,10 +81,8 @@ def test_live_api_osv_dev_parity_against_real_osv_scanner(
         encoding="utf-8",
     )
 
-    # Query live api.osv.dev with both real osv-scanner 2.7.0 (with ScanGoModVersion=true) and py-osv-scanner
-    osv_cfg = tmp_path / "osv-scanner.toml"
-    osv_cfg.write_text("ScanGoModVersion = true\n", encoding="utf-8")
-    oracle_payload = oracle_scan_live(tmp_path, mode="dir", config_path=osv_cfg)
+    # Query live api.osv.dev with both default real osv-scanner 2.7.0 and default py-osv-scanner
+    oracle_payload = oracle_scan_live(tmp_path, mode="dir")
     py_osv_scanner_result = py_osv_scanner.scan_directory(tmp_path)
     py_osv_scanner_payload = py_osv_scanner.to_osv_scanner_json(py_osv_scanner_result)
 

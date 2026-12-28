@@ -5,6 +5,15 @@ All notable changes to `py-osv-scanner` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-28
+
+### Changed
+- **Go `go.mod` `stdlib` default parity:** `parse_go_mod`, `extract_packages`, `scan_lockfiles`, `scan_directory`, and the CLI (`--scan-go-mod-version`) now default `scan_go_mod_version=False`, omitting `stdlib` by default to match Google `osv-scanner 2.7.0`'s `ScanGoModVersion = false` behavior and avoid false-positive `stdlib` alerts from minimum-language `go X.Y` directives.
+- **2-part Go version normalization:** When `scan_go_mod_version=True`, 2-part `go X.Y` directives (e.g. `go 1.23`) are normalized to `X.Y.99` (`1.23.99`) matching upstream `osv-scanner`.
+
+### Added
+- **Reusable manifest coverage filter:** Exported `filter_covered_manifests(paths: Sequence[Path]) -> list[Path]` from `py_osv_scanner` and `py_osv_scanner.scanner` so consumers with custom file walkers can apply the exact same lockfile/manifest precedence rules (`Cargo.lock` -> `Cargo.toml`, Python lockfiles -> `pyproject.toml`, `*.csproj` -> `Directory.Packages.props`, `go.mod` -> `go.sum`).
+
 ## [0.2.5] - 2026-12-27
 
 ### Fixed

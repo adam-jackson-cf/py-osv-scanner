@@ -149,6 +149,7 @@ def extract_packages(
     content: str | None = None,
     source_path: str | None = None,
     scan_root: str | Path | None = None,
+    scan_go_mod_version: bool = False,
     _repo_poms: dict[str, Path] | None = None,
 ) -> list[ExtractedPackage]:
     """Extract canonical dependencies from a lockfile or manifest offline.
@@ -221,6 +222,12 @@ def extract_packages(
             source_path=display_path,
             base_dir=base_dir,
             scan_root=resolved_scan_root,
+        )
+    if parser is parse_go_mod:
+        return parse_go_mod(
+            text,
+            source_path=display_path,
+            scan_go_mod_version=scan_go_mod_version,
         )
     return parser(text, display_path)
 

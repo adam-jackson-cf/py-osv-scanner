@@ -92,6 +92,7 @@ def scan_lockfiles(
     api_base_url: str | None = None,
     timeout_seconds: float = 30.0,
     cache_dir: Path | None = None,
+    scan_go_mod_version: bool = False,
 ) -> ScanResult:
     """Scan explicit lockfiles and/or Go source roots and return a structured ScanResult."""
     root = Path(base_dir).resolve() if base_dir is not None else None
@@ -129,6 +130,7 @@ def scan_lockfiles(
                     parser_format=fmt,
                     source_path=display_path,
                     scan_root=root,
+                    scan_go_mod_version=scan_go_mod_version,
                     _repo_poms=repo_poms,
                 )
             except UnsupportedLockfileError:
@@ -196,6 +198,52 @@ def scan_lockfiles(
     )
 
 
+def _safe_resolved_parent(path: Path) -> Path:
+    try:
+        return path.resolve(strict=False).parent
+    except (OSError, RuntimeError):
+        return path.parent
+
+
+def filter_covered_manifests(paths: Sequence[Path]) -> list[Path]:
+    """Suppress manifests already covered by authoritative lockfiles or project files.
+
+    Removes:
+    - ``go.sum`` when ``go.mod`` exists in the same directory
+    - ``Cargo.toml`` in the same directory or a subdirectory of ``Cargo.lock``
+    - ``pyproject.toml`` in the same directory or a subdirectory of a Python lockfile
+      (``uv.lock``, ``poetry.lock``, ``pdm.lock``, ``Pipfile.lock``)
+    - ``Directory.Packages.props`` when any ``*.csproj`` exists in the same directory
+      or a subdirectory of it
+    """
+    normalized = [(path, _safe_resolved_parent(path)) for path in paths]
+    go_mod_dirs = {parent for path, parent in normalized if path.name == GO_MANIFEST_NAME}
+    cargo_lock_dirs = [parent for path, parent in normalized if path.name == "Cargo.lock"]
+    python_lock_dirs = [
+        parent for path, parent in normalized if path.name in _PYTHON_LOCKFILE_NAMES
+    ]
+    csproj_parents = [parent for path, parent in normalized if path.suffix.lower() == ".csproj"]
+
+    filtered: list[Path] = []
+    for path, parent in normalized:
+        if path.name == "go.sum" and parent in go_mod_dirs:
+            continue
+        if path.name == "Cargo.toml" and any(
+            parent.is_relative_to(lock_dir) for lock_dir in cargo_lock_dirs
+        ):
+            continue
+        if path.name == "pyproject.toml" and any(
+            parent.is_relative_to(lock_dir) for lock_dir in python_lock_dirs
+        ):
+            continue
+        if path.name == "Directory.Packages.props" and any(
+            cp_parent.is_relative_to(parent) for cp_parent in csproj_parents
+        ):
+            continue
+        filtered.append(path)
+    return filtered
+
+
 def discover_lockfiles(
     directory: str | Path,
     *,
@@ -216,40 +264,15 @@ def discover_lockfiles(
             if d not in excluded_dirs
             and (exclude_predicate is None or not exclude_predicate(current / d))
         )
-        file_set = set(filenames)
         for fname in sorted(filenames):
             candidate = current / fname
             if not is_supported_lockfile(candidate):
                 continue
             if exclude_predicate is not None and exclude_predicate(candidate):
                 continue
-            # Prefer go.mod over go.sum when both exist in the same directory
-            if fname == "go.sum" and GO_MANIFEST_NAME in file_set:
-                continue
             discovered.append(candidate)
 
-    # Suppress Cargo.toml / pyproject.toml covered by same-directory or ancestor workspace lockfiles,
-    # and suppress Directory.Packages.props when .csproj files exist under it.
-    cargo_lock_dirs = [p.parent for p in discovered if p.name == "Cargo.lock"]
-    python_lock_dirs = [p.parent for p in discovered if p.name in _PYTHON_LOCKFILE_NAMES]
-    csproj_paths = [p for p in discovered if p.suffix.lower() == ".csproj"]
-
-    filtered: list[Path] = []
-    for path in discovered:
-        if path.name == "Cargo.toml" and any(
-            path.parent.is_relative_to(lock_dir) for lock_dir in cargo_lock_dirs
-        ):
-            continue
-        if path.name == "pyproject.toml" and any(
-            path.parent.is_relative_to(lock_dir) for lock_dir in python_lock_dirs
-        ):
-            continue
-        if path.name == "Directory.Packages.props" and any(
-            cp.is_relative_to(path.parent) for cp in csproj_paths
-        ):
-            continue
-        filtered.append(path)
-    return filtered
+    return filter_covered_manifests(discovered)
 
 
 def scan_directory(
@@ -263,6 +286,7 @@ def scan_directory(
     api_base_url: str | None = None,
     timeout_seconds: float = 30.0,
     cache_dir: Path | None = None,
+    scan_go_mod_version: bool = False,
 ) -> ScanResult:
     """Discover lockfiles under ``directory`` and scan them for vulnerabilities."""
     root = Path(directory).resolve()
@@ -282,4 +306,5 @@ def scan_directory(
         api_base_url=api_base_url,
         timeout_seconds=timeout_seconds,
         cache_dir=cache_dir,
+        scan_go_mod_version=scan_go_mod_version,
     )

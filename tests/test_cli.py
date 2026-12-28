@@ -105,3 +105,76 @@ def test_cli_scan_offline_db_exit_codes_and_json(
     rc_err = main(["scan", "--offline", str(proj_vuln)])
     assert rc_err == 2
     assert "error:" in capsys.readouterr().err
+
+
+def test_cli_extract_and_scan_go_mod_version_flag(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    go_mod = tmp_path / "go.mod"
+    go_mod.write_text(
+        "module example.com/app\n\ngo 1.23\n\nrequire github.com/gin-gonic/gin v1.9.1\n",
+        encoding="utf-8",
+    )
+
+    # Default omits stdlib
+    rc_default = main(["extract", "--format", "json", str(go_mod)])
+    assert rc_default == 0
+    assert [
+        (p["ecosystem"], p["name"], p["version"]) for p in json.loads(capsys.readouterr().out)
+    ] == [("Go", "github.com/gin-gonic/gin", "1.9.1")]
+
+    # --scan-go-mod-version emits normalized stdlib (1.23 -> 1.23.99)
+    rc_optin = main(["extract", "--format", "json", "--scan-go-mod-version", str(go_mod)])
+    assert rc_optin == 0
+    assert [
+        (p["ecosystem"], p["name"], p["version"]) for p in json.loads(capsys.readouterr().out)
+    ] == [
+        ("Go", "github.com/gin-gonic/gin", "1.9.1"),
+        ("Go", "stdlib", "1.23.99"),
+    ]
+
+    # scan_directory also respects scan_go_mod_version with offline DB
+    db_root = tmp_path / "go-db"
+    (db_root / "Go").mkdir(parents=True)
+    advisory = {
+        "id": "GO-2025-9999",
+        "affected": [
+            {
+                "package": {"ecosystem": "Go", "name": "stdlib"},
+                "ranges": [
+                    {
+                        "type": "SEMVER",
+                        "events": [{"introduced": "0"}, {"fixed": "1.24.0"}],
+                    }
+                ],
+            }
+        ],
+    }
+    (db_root / "Go" / "GO-2025-9999.json").write_text(json.dumps(advisory), encoding="utf-8")
+
+    rc_scan_default = main(
+        ["scan", "--offline", "--offline-db", str(db_root), "--format", "json", str(tmp_path)]
+    )
+    assert rc_scan_default == 0
+    assert json.loads(capsys.readouterr().out) == {"results": []}
+
+    rc_scan_optin = main(
+        [
+            "scan",
+            "--offline",
+            "--offline-db",
+            str(db_root),
+            "--format",
+            "json",
+            "--scan-go-mod-version",
+            str(tmp_path),
+        ]
+    )
+    assert rc_scan_optin == 1
+    scan_payload = json.loads(capsys.readouterr().out)
+    assert [
+        (p["package"]["name"], p["package"]["version"])
+        for r in scan_payload["results"]
+        for p in r["packages"]
+    ] == [("stdlib", "1.23.99")]
